@@ -289,9 +289,11 @@ class ResponseService(BaseService):
         await self.get_service('data_svc').store(source)
         blue_op_name = self.get_config(prop='op_name', name='response')
         access = self.Access.BLUE if op_type == 'visible' else self.Access.HIDDEN
+        # the hidden operation belongs to the blue group, like the agents it starts with
+        group = None if op_type == 'visible' else 'blue'
         self.ops[op_type] = Operation(name=blue_op_name, agents=self.agents, adversary=self.adversary,
                                       source=source, access=access, planner=planner, state='running',
-                                      auto_close=False, jitter='1/4')
+                                      auto_close=False, jitter='1/4', group=group)
         obj = await self.get_service('data_svc').locate('objectives', match=dict(name='default'))
         self.ops[op_type].objective = deepcopy(obj[0])
         self.ops[op_type].set_start_details()
