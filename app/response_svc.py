@@ -42,6 +42,7 @@ class ResponseService(BaseService):
 
     def __init__(self, services):
         self.log = self.add_service('response_svc', self)
+        self.auth_svc = services.get('auth_svc')
         self.data_svc = services.get('data_svc')
         self.rest_svc = services.get('rest_svc')
         self.agents = []
