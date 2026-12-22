@@ -8,6 +8,7 @@ from aiohttp_jinja2 import template
 from copy import deepcopy
 
 from app.objects.secondclass.c_fact import Fact
+from app.service.auth_svc import check_authorization
 from app.objects.c_operation import Operation
 from app.objects.c_source import Source
 from app.objects.secondclass.c_result import Result
@@ -41,6 +42,7 @@ class ResponseService(BaseService):
 
     def __init__(self, services):
         self.log = self.add_service('response_svc', self)
+        self.auth_svc = services.get('auth_svc')
         self.data_svc = services.get('data_svc')
         self.rest_svc = services.get('rest_svc')
         self.agents = []
@@ -51,11 +53,13 @@ class ResponseService(BaseService):
         self.search_time_range = 600000
         self.ops = dict()
 
+    @check_authorization
     @template('response.html')
     async def splash(self, request):
         await self.apply_adversary_config()
         return dict(auto_response=self.adversary)
 
+    @check_authorization
     async def update_responder(self, request):
         data = dict(await request.json())
         self.set_config(name='response', prop='adversary', value=data['adversary_id'])
@@ -63,6 +67,7 @@ class ResponseService(BaseService):
         await self._save_configurations()
         return web.json_response('complete')
 
+    @check_authorization
     async def response_adversaries(self, request):
         adversaries = [a for a in await self.data_svc.locate('adversaries') if await a.which_plugin() == 'response']
         await self.apply_adversary_config()
@@ -70,6 +75,7 @@ class ResponseService(BaseService):
         res = dict(adversaries=adversaries, auto_response=self.adversary.adversary_id if self.adversary else None)
         return web.json_response(res)
 
+    @check_authorization
     async def response_abilities(self, request):
         abilities = [a for a in await self.data_svc.locate('abilities') if await a.which_plugin() == 'response']
         await self.apply_adversary_config()
@@ -304,9 +310,11 @@ class ResponseService(BaseService):
         await self.get_service('data_svc').store(source)
         blue_op_name = self.get_config(prop='op_name', name='response')
         access = self.Access.BLUE if op_type == 'visible' else self.Access.HIDDEN
+        # the hidden operation belongs to the blue group, like the agents it starts with
+        group = None if op_type == 'visible' else 'blue'
         self.ops[op_type] = Operation(name=blue_op_name, agents=self.agents, adversary=self.adversary,
                                       source=source, access=access, planner=planner, state='running',
-                                      auto_close=False, jitter='1/4')
+                                      auto_close=False, jitter='1/4', group=group)
         obj = await self.get_service('data_svc').locate('objectives', match=dict(name='default'))
         self.ops[op_type].objective = deepcopy(obj[0])
         self.ops[op_type].set_start_details()
