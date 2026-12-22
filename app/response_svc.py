@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import uuid
 import yaml
 
@@ -12,6 +13,7 @@ from app.service.auth_svc import check_authorization
 from app.objects.c_operation import Operation
 from app.objects.c_source import Source
 from app.objects.secondclass.c_result import Result
+from app.utility.base_planning_svc import BasePlanningService
 from app.utility.base_service import BaseService
 from plugins.response.app.c_processtree import ProcessTree
 
@@ -180,19 +182,52 @@ class ResponseService(BaseService):
         Task an agent with one step of the adversary: an ability ID, or a step object with its own values.
         Those values replace the facts with the same trait. A trait that the step sets only for other
         platforms gets no value, so that the agent does not run the ability with a value the step did not ask for.
+        If no command comes out of it, the log says why.
         """
-        if isinstance(step, str):
-            return await self.rest_svc.task_agent_with_ability(paw=agent.paw, ability_id=step,
-                                                               obfuscator='plain-text', facts=facts)
-        step_facts = {v['trait']: None for values in step.values.values() for v in values}
-        step_facts.update({v['trait']: Fact(trait=v['trait'], value=v['value']) for v in step.values.get(agent.platform, [])})
-        facts = [fact for fact in step_facts.values() if fact] + [fact for fact in facts if fact.trait not in step_facts]
-        links = await self.rest_svc.task_agent_with_ability(paw=agent.paw, ability_id=step.ability_id,
+        ability_id, step_facts = getattr(step, 'ability_id', step), {}
+        if not isinstance(step, str):
+            step_facts = {v['trait']: None for values in step.values.values() for v in values}
+            step_facts.update({v['trait']: Fact(trait=v['trait'], value=v['value']) for v in step.values.get(agent.platform, [])})
+            facts = [fact for fact in step_facts.values() if fact] + [fact for fact in facts if fact.trait not in step_facts]
+        links = await self.rest_svc.task_agent_with_ability(paw=agent.paw, ability_id=ability_id,
                                                             obfuscator='plain-text', facts=facts)
-        for link in links:
-            # The report finds the step by its ID, and a value of the step is not stored as a found fact.
-            link.step_id, link.step_facts = step.step_id, step_facts
+        if not links:
+            self._log_no_command(agent, ability_id, await self._get_no_command_reason(agent, ability_id, step_facts, facts))
+        if not isinstance(step, str):
+            for link in links:
+                # The report finds the step by its ID, and a value of the step is not stored as a found fact.
+                link.step_id, link.step_facts = step.step_id, step_facts
         return links
+
+    def _log_no_command(self, agent, ability_id, reason):
+        self.log.info('No command for ability %s on agent %s: %s', ability_id, agent.paw, reason)
+
+    async def _get_no_command_reason(self, agent, ability_id, step_facts, facts):
+        """Go through what core needs to make a command, in the same order, and tell what is not there."""
+        if not await self.data_svc.locate('agents', match=dict(paw=agent.paw)):
+            return 'the agent no longer exists'
+        abilities = await self.data_svc.locate('abilities', match=dict(ability_id=ability_id))
+        if not abilities:
+            return 'the ability does not exist'
+        if not agent.privileged_to_run(abilities[0]):
+            return 'the ability needs the privilege %s' % abilities[0].privilege
+        executors = abilities[0].find_executors(agent.executors, agent.platform)
+        if not executors:
+            return 'the ability has no command for %s with the executors %s' % (agent.platform, list(agent.executors))
+        known = [fact.trait for fact in facts]
+        missing = [self._get_traits(agent, executor).difference(known) for executor in executors]
+        if not all(missing):
+            return 'its command could not be built with the given values'
+        missing = set().union(*missing)
+        only_elsewhere = sorted(missing.intersection(step_facts))
+        if only_elsewhere:
+            return 'the step has no value for %s on %s, only for other platforms' % (', '.join(only_elsewhere), agent.platform)
+        return 'there is no value for %s' % ', '.join(sorted(missing))
+
+    def _get_traits(self, agent, executor):
+        """Get the traits that the command of an executor needs a value for."""
+        command = agent.replace(agent.encode_string(executor.test), file_svc=self.get_service('file_svc'))
+        return set(variable.split('[')[0] for variable in re.findall(BasePlanningService.re_variable, command))
 
     async def find_child_processes(self, blue_agent, step, original_pid, relationships, op_type, depth=5):
         process_tree_links = []
@@ -201,6 +236,9 @@ class ResponseService(BaseService):
         parent_guids = [await self._get_original_guid(original_pid, relationships)]
         child_guids = []
         count = 1
+        if depth < 1:
+            self._log_no_command(blue_agent, getattr(step, 'ability_id', step),
+                                 'child_process_recursion_depth is %s in the configuration of this plugin' % depth)
         while parent_guids and count <= depth:
             for pguid in parent_guids:
                 facts = [Fact(trait='host.process.guid', value=pguid),
