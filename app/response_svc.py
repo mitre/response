@@ -137,6 +137,9 @@ class ResponseService(BaseService):
         self.agents = await self.data_svc.locate('agents', match=dict(access=self.Access.BLUE))
         await self.apply_adversary_config()
         self.abilities = []
+        if any(isinstance(step, dict) for step in self.adversary.atomic_ordering):
+            self.abilities = self.adversary.steps
+            return
         for a in self.adversary.atomic_ordering:
             if a not in self.abilities:
                 self.abilities.append(a)
@@ -146,16 +149,17 @@ class ResponseService(BaseService):
                  Fact(trait='sysmon.time.range', value=self.search_time_range)]
         links = []
         relationships = []
-        for ability_id in self.abilities:
+        for step in self.abilities:
+            ability_id = getattr(step, 'ability_id', step)
             if ability_id == self.child_process_ability_id:
                 depth = self.get_config(prop='child_process_recursion_depth', name='response')
                 if not depth:
                     depth = 5
                 ability_facts, ability_links, ability_relationships = \
-                    await self.find_child_processes(blue_agent, ability_id, original_pid, relationships, op_type, depth)
+                    await self.find_child_processes(blue_agent, step, original_pid, relationships, op_type, depth)
             else:
                 ability_facts, ability_links, ability_relationships = \
-                    await self.run_ability_on_agent(blue_agent, red_agent_pid, ability_id, facts, original_pid,
+                    await self.run_ability_on_agent(blue_agent, red_agent_pid, step, facts, original_pid,
                                                     relationships, op_type)
                 if ability_id == self.collect_guid_ability_id:
                     for link in ability_links:
@@ -165,7 +169,26 @@ class ResponseService(BaseService):
             relationships.extend(ability_relationships)
         return facts, links
 
-    async def find_child_processes(self, blue_agent, ability_id, original_pid, relationships, op_type, depth=5):
+    async def task_agent_with_step(self, agent, step, facts):
+        """
+        Task an agent with one step of the adversary: an ability ID, or a step object with its own values.
+        Those values replace the facts with the same trait. A trait that the step sets only for other
+        platforms gets no value, so that the agent does not run the ability with a value the step did not ask for.
+        """
+        if isinstance(step, str):
+            return await self.rest_svc.task_agent_with_ability(paw=agent.paw, ability_id=step,
+                                                               obfuscator='plain-text', facts=facts)
+        step_facts = {v['trait']: None for values in step.values.values() for v in values}
+        step_facts.update({v['trait']: Fact(trait=v['trait'], value=v['value']) for v in step.values.get(agent.platform, [])})
+        facts = [fact for fact in step_facts.values() if fact] + [fact for fact in facts if fact.trait not in step_facts]
+        links = await self.rest_svc.task_agent_with_ability(paw=agent.paw, ability_id=step.ability_id,
+                                                            obfuscator='plain-text', facts=facts)
+        for link in links:
+            # The report finds the step by its ID, and a value of the step is not stored as a found fact.
+            link.step_id, link.step_facts = step.step_id, step_facts
+        return links
+
+    async def find_child_processes(self, blue_agent, step, original_pid, relationships, op_type, depth=5):
         process_tree_links = []
         ability_facts = []
         ability_relationships = []
@@ -176,8 +199,7 @@ class ResponseService(BaseService):
             for pguid in parent_guids:
                 facts = [Fact(trait='host.process.guid', value=pguid),
                          Fact(trait='sysmon.time.range', value=self.search_time_range)]
-                links = await self.rest_svc.task_agent_with_ability(paw=blue_agent.paw, ability_id=ability_id,
-                                                                    obfuscator='plain-text', facts=facts)
+                links = await self.task_agent_with_step(blue_agent, step, facts)
                 await self.save_to_operation(links, op_type)
                 await self.wait_for_link_completion(links, blue_agent)
                 for link in links:
@@ -245,9 +267,8 @@ class ResponseService(BaseService):
                 guid = rel.target.value
         return pid, guid, parent_guid
 
-    async def run_ability_on_agent(self, blue_agent, red_agent_pid, ability_id, agent_facts, original_pid, relationships, op_type):
-        links = await self.rest_svc.task_agent_with_ability(paw=blue_agent.paw, ability_id=ability_id,
-                                                            obfuscator='plain-text', facts=agent_facts)
+    async def run_ability_on_agent(self, blue_agent, red_agent_pid, step, agent_facts, original_pid, relationships, op_type):
+        links = await self.task_agent_with_step(blue_agent, step, agent_facts)
         await self.save_to_operation(links, op_type)
         await self.wait_for_link_completion(links, blue_agent)
         ability_facts = []
