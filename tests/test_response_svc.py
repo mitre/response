@@ -3,7 +3,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-response_svc = pytest.importorskip('plugins.response.app.response_svc', reason='needs the Caldera server code')
+try:
+    from plugins.response.app import response_svc
+except ImportError as error:
+    pytest.fail('These tests need the Caldera server code and its packages, and they must be started from the Caldera root, e.g. '
+                '"python -m pytest plugins/response/tests". Import error: %s' % error, pytrace=False)
 
 
 def step(step_id, **values):

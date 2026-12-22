@@ -4,8 +4,7 @@ import os
 import re
 
 import pytest
-
-yaml = pytest.importorskip("yaml")
+import yaml
 
 
 PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
