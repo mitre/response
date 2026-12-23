@@ -8,7 +8,7 @@ import pickle
 
 import pytest
 
-from app.objects.c_adversary import Adversary
+from app.objects.c_adversary import Adversary, DEFAULT_OBJECTIVE_ID
 from app.objects.c_agent import Agent
 from app.objects.c_objective import Objective
 from app.objects.c_planner import Planner
@@ -33,7 +33,7 @@ async def services(monkeypatch):
     RestService()
     ContactService()
     await data_svc.store(Planner(name='batch', planner_id='batch', module='app.planners.batch', params={}))
-    await data_svc.store(Objective(id='default-objective', name='default'))
+    await data_svc._verify_default_objective_exists()
     adversary_id = BaseWorld.get_config(prop='adversary', name='response')
     await data_svc.load_yaml_file(Adversary, os.path.join(ADVERSARIES_DIR, '%s.yml' % adversary_id),
                                   BaseWorld.Access.BLUE)
@@ -57,6 +57,23 @@ async def _start_response_operations(services):
         await response_svc.create_operation(source=await response_svc.create_fact_source(), op_type=op_type)
         await services['data_svc'].store(response_svc.ops[op_type])
     return response_svc.ops
+
+
+@pytest.mark.parametrize('objective_id, name', [(DEFAULT_OBJECTIVE_ID, 'default'), (DEFAULT_OBJECTIVE_ID, 'renamed'), ('own', 'default')])
+async def test_operations_have_the_default_objective(services, objective_id, name):
+    services['data_svc'].ram['objectives'] = [Objective(id='other', name='other'), Objective(id=objective_id, name=name)]
+    ops = await _start_response_operations(services)
+    assert {(op.objective.id, op.objective.name) for op in ops.values()} == {(objective_id, name)}
+
+
+async def test_operations_start_whatever_a_user_names_the_objects(services):
+    """The objects are all that the plugin finds in the data service. Only a planner is known by its name."""
+    renamed = [obj for kind, objects in services['data_svc'].ram.items() if kind != 'planners' for obj in objects]
+    assert {type(obj) for obj in renamed} >= {Adversary, Objective}
+    for obj in renamed:
+        obj.name = 'renamed'
+    ops = await _start_response_operations(services)
+    assert [op.objective.name for op in ops.values()] == [op.adversary.name for op in ops.values()] == ['renamed', 'renamed']
 
 
 async def test_operations_keep_their_access(services):

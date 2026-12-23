@@ -10,6 +10,7 @@ from copy import deepcopy
 
 from app.objects.secondclass.c_fact import Fact
 from app.service.auth_svc import check_authorization
+from app.objects.c_adversary import DEFAULT_OBJECTIVE_ID
 from app.objects.c_operation import Operation
 from app.objects.c_source import Source
 from app.objects.secondclass.c_result import Result
@@ -353,7 +354,9 @@ class ResponseService(BaseService):
         self.ops[op_type] = Operation(name=blue_op_name, agents=self.agents, adversary=self.adversary,
                                       source=source, access=access, planner=planner, state='running',
                                       auto_close=False, jitter='1/4', group=group)
-        obj = await self.get_service('data_svc').locate('objectives', match=dict(name='default'))
+        # a user can give the default objective another name, its id stays
+        obj = await self.get_service('data_svc').locate('objectives', match=dict(id=DEFAULT_OBJECTIVE_ID)) or \
+            await self.get_service('data_svc').locate('objectives', match=dict(name='default'))
         self.ops[op_type].objective = deepcopy(obj[0])
         self.ops[op_type].set_start_details()
 
