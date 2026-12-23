@@ -5,6 +5,11 @@ name = 'Response'
 description = 'An automated incident response plugin'
 address = '/plugin/responder/gui'
 access = BaseWorld.Access.BLUE
+# What Caldera can do with this plugin while the server runs
+# No reload: the saved state of the server can hold process trees, which are objects of this plugin's code
+live = ('on', 'off')
+
+ELASTICAT_ABILITY = '1837b43e-4fff-46b2-a604-a602f7540469'
 
 
 async def enable(services):
@@ -17,7 +22,7 @@ async def enable(services):
     app.router.add_route('GET', '/plugin/responder/adversaries', response_svc.response_adversaries)
     app.router.add_route('GET', '/plugin/responder/abilities', response_svc.response_abilities)
 
-    _register_agent('1837b43e-4fff-46b2-a604-a602f7540469')  # Elasticat agent
+    _register_agent(ELASTICAT_ABILITY)
 
     if BaseWorld.get_config('auto_operation_enable', 'response'):
         await response_svc.register_handler(services.get('event_svc'))
@@ -28,6 +33,10 @@ async def expansion(services):
     await response_svc.apply_adversary_config()
 
 
+async def destroy(services):
+    _unregister_agent(ELASTICAT_ABILITY)
+
+
 def _register_agent(ability_id):
     """
     Registers an agent with caldera -- the agent's launch commands and variations
@@ -36,3 +45,11 @@ def _register_agent(ability_id):
     agents = set(BaseWorld.get_config(name='agents', prop='deployments'))
     agents.add(ability_id)
     BaseWorld.set_config(name='agents', prop='deployments', value=list(agents))
+
+
+def _unregister_agent(ability_id):
+    """
+    Takes an agent out of the 'Deploy Agent' modal again. Does nothing when it is not there.
+    """
+    agents = [agent for agent in BaseWorld.get_config(name='agents', prop='deployments') or [] if agent != ability_id]
+    BaseWorld.set_config(name='agents', prop='deployments', value=agents)
