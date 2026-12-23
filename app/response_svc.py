@@ -328,13 +328,13 @@ class ResponseService(BaseService):
                                                             red_agent_pid, original_pid))
         return ability_facts, links, ability_relationships
 
-    @staticmethod
-    async def wait_for_link_completion(links, agent):
+    async def wait_for_link_completion(self, links, agent):
+        """Wait until each command has run or is not going to run. Without its agent nobody answers: it was deleted, or is
+        not trusted any more. An agent that comes back after it was deleted is a new object with the same paw."""
         for link in links:
-            while not (link.finish or link.can_ignore()):
+            while not (link.finish or link.can_ignore()) and \
+                    await self.data_svc.locate('agents', match=dict(paw=agent.paw, trusted=True)):
                 await asyncio.sleep(3)
-                if not agent.trusted:
-                    break
 
     @staticmethod
     async def create_fact_source():

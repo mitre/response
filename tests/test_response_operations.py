@@ -2,14 +2,18 @@
 
 Run from the caldera root, e.g. ``python -m pytest plugins/response/tests``.
 """
+import ast
 import asyncio
 import copy
+import glob
 import os
 import pickle
+from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from app.api.v2.managers.agent_api_manager import AgentApiManager
 from app.objects.c_ability import Ability
 from app.objects.c_adversary import Adversary, DEFAULT_OBJECTIVE_ID
 from app.objects.c_agent import Agent
@@ -18,6 +22,7 @@ from app.objects.c_objective import Objective
 from app.objects.c_planner import Planner
 from app.objects.secondclass.c_executor import Executor
 from app.objects.secondclass.c_link import Link
+from app.service.app_svc import AppService
 from app.service.contact_svc import ContactService
 from app.service.data_svc import DataService
 from app.service.knowledge_svc import KnowledgeService
@@ -135,9 +140,9 @@ async def test_hidden_operation_keeps_blue_agents_after_save_and_restore(service
     assert _paws(restored) == {'bluepaw'}
 
 
-async def _respond(services, limits, decide=None):
-    """Answer one process while the blue agent asks for work. Returns the visible operation and the ids of the commands the agent got."""
-    data_svc, contact_svc = services['data_svc'], services['contact_svc']
+async def _prepare_response(services, limits):
+    """Store an adversary with three commands, a blue and a red agent. Returns the two agents."""
+    data_svc = services['data_svc']
     BaseWorld.apply_config('main', {'app.contact.http': 'http://127.0.0.1:8888', 'plugins': []})
     data_svc.add_service('event_svc', MagicMock(fire_event=AsyncMock()))
     KnowledgeService()
@@ -149,8 +154,18 @@ async def _respond(services, limits, decide=None):
                                      executors=[Executor(name='psh', platform='windows', command='run %d' % i)]))
     await data_svc.store(Adversary(adversary_id='steps', name='steps', atomic_ordering=['0', '1', '2']))
     BaseWorld.set_config('response', 'adversary', 'steps')
-    blue = await data_svc.store(_agent('bluepaw', 'blue'))
-    red = await data_svc.store(_agent('redpaw', 'red'))
+    return await data_svc.store(_agent('bluepaw', 'blue')), await data_svc.store(_agent('redpaw', 'red'))
+
+
+def _answer(agent, instruction):
+    link = next(link for link in agent.links if link.unique == instruction.id)
+    link.status, link.finish, link.facts = 0, link.get_current_timestamp(), [None]
+
+
+async def _respond(services, limits, decide=None):
+    """Answer one process while the blue agent asks for work. Returns the visible operation and the ids of the commands the agent got."""
+    contact_svc = services['contact_svc']
+    blue, red = await _prepare_response(services, limits)
     response_svc, given = ResponseService(services), []
     response = asyncio.ensure_future(response_svc.respond_to_pid('42', red, 'visible'))
     for _ in range(300):
@@ -159,8 +174,7 @@ async def _respond(services, limits, decide=None):
             decide(link)
         for instruction in await contact_svc._get_instructions(blue):
             given.append(instruction.id)
-            link = next(link for link in blue.links if link.unique == instruction.id)
-            link.status, link.finish, link.facts = 0, link.get_current_timestamp(), [None]
+            _answer(blue, instruction)
         if response.done():
             break
     assert response.done(), 'The response waits for ever.'
@@ -186,3 +200,86 @@ async def test_response_does_not_wait_for_a_command_that_is_ignored(services, no
         operation, given = await _respond(services, {}, decide)
         assert not given
         assert operation.chain and not any(link.finish for link in operation.chain)
+
+
+async def _delete(services, agent):
+    manager = AgentApiManager(services['data_svc'], None)
+    await manager.remove_object_from_memory_by_id(identifier=agent.paw, ram_key='agents', id_property='paw')
+
+
+async def _delete_in_old_api(services, agent):
+    await services['rest_svc'].delete_agent(dict(paw=agent.paw))
+
+
+async def _take_trust(services, agent):
+    AgentApiManager(services['data_svc'], None).find_and_update_object('agents', dict(trusted=False), dict(paw=agent.paw))
+
+
+async def _stay_silent(services, agent):
+    """The check of core that looks for agents nobody has heard of. It repeats for ever."""
+    agent.last_trusted_seen -= timedelta(days=1)
+    check = asyncio.ensure_future(AppService(None).start_sniffer_untrusted_agents())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    check.cancel()
+
+
+async def _stop(services, agent):
+    await agent.kill()
+    await _stay_silent(services, agent)
+
+
+async def _delete_and_come_back(services, agent):
+    """The new agent has the same paw. It leaves, too."""
+    await _delete(services, agent)
+    returned = await services['data_svc'].store(_agent(agent.paw, 'blue'))
+    assert returned is not agent
+    for _ in range(20):
+        await asyncio.sleep(0)
+    await _stay_silent(services, returned)
+
+
+@pytest.mark.parametrize('has_command', [False, True])
+@pytest.mark.parametrize('leave', [_delete, _delete_in_old_api, _take_trust, _stay_silent, _stop, _delete_and_come_back])
+async def test_response_does_not_wait_for_an_agent_that_is_gone(services, no_waits, leave, has_command):
+    """The other blue agent of the host still gets its commands."""
+    BaseWorld.apply_config('agents', dict(untrusted_timer=90))
+    contact_svc = services['contact_svc']
+    blue, red = await _prepare_response(services, {})
+    other = await services['data_svc'].store(_agent('bluepaw2', 'blue'))
+    response = asyncio.ensure_future(ResponseService(services).respond_to_pid('42', red, 'visible'))
+    while not blue.links:
+        await asyncio.sleep(0)
+    if has_command:
+        assert await contact_svc._get_instructions(blue)
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not response.done()
+    await leave(services, blue)
+    given = 0
+    for _ in range(300):
+        await asyncio.sleep(0)
+        for instruction in await contact_svc._get_instructions(other):
+            _answer(other, instruction)
+            given += 1
+        if response.done():
+            break
+    is_done = response.done()
+    response.cancel()
+    assert is_done, 'The response waits for ever.'
+    assert given == 3
+
+
+def test_every_wait_of_the_plugin_is_known():
+    """A loop that sleeps has to end when what it waits for is gone. A new one needs a test like the one above."""
+    waits = []
+    # What the server runs. The payloads run on the computer of an agent.
+    for path in [os.path.join(PLUGIN_DIR, 'hook.py'), *glob.glob(os.path.join(PLUGIN_DIR, 'app', '**', '*.py'), recursive=True)]:
+        with open(path, encoding='utf-8') as file:
+            tree = ast.parse(file.read())
+        for function in ast.walk(tree):
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                loops = [loop for loop in ast.walk(function) if isinstance(loop, (ast.While, ast.For, ast.AsyncFor))]
+                waits += [function.name for loop in loops if any(isinstance(node, ast.Attribute) and node.attr == 'sleep' or
+                                                                 isinstance(node, ast.Name) and node.id == 'sleep' for node in ast.walk(loop))]
+    assert set(waits) == {'wait_for_link_completion'}
