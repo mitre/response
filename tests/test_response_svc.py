@@ -75,4 +75,4 @@ class TestResponseAdversarySteps:
     @pytest.mark.asyncio
     async def test_child_process_ability_uses_the_values_of_the_step(self, run_adversary):
         tasks = await run_adversary([step('s1', linux={'sysmon.time.range': '5'})], child_process_ability='ab1')
-        assert [task[:2] for task in tasks] == [('ab1', {'host.process.guid': None, 'sysmon.time.range': '5'})]
+        assert [task[:2] for task in tasks] == [('ab1', {'sysmon.time.range': '5'})]

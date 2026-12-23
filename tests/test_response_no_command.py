@@ -17,6 +17,7 @@ from app.objects.c_adversary import Adversary
 from app.objects.c_agent import Agent
 from app.objects.c_obfuscator import Obfuscator
 from app.objects.secondclass.c_executor import Executor
+from app.objects.secondclass.c_fact import Fact
 from app.service.data_svc import DataService
 from app.service.knowledge_svc import KnowledgeService
 from app.service.rest_svc import RestService
@@ -131,6 +132,40 @@ class TestReasons:
         BaseWorld.set_config('response', 'child_process_ability', 'ab1')
         BaseWorld.set_config('response', 'child_process_recursion_depth', -1)
         assert await respond(agent, 'ab1') == ([], [('ab1', 'child_process_recursion_depth is -1 in the configuration of this plugin')])
+
+    async def test_no_guid_of_the_process(self, respond, agent, services):
+        await services['data_svc'].store(Ability(ability_id='ab3', name='ab3', executors=[
+            Executor(name='sh', platform='linux', command='children #{host.process.guid}')]))
+        BaseWorld.set_config('response', 'child_process_ability', 'ab3')
+        assert await respond(agent, 'ab3') == ([], [('ab3', 'there is no value for host.process.guid')])
+        links, lines = await respond(agent, _step('s1', 'ab3', linux={'host.process.guid': 'guid-7'}))
+        assert [BaseWorld.decode_bytes(link.command) for link in links] == ['children guid-7']
+        assert not lines
+
+
+async def test_a_value_that_is_not_known_is_in_no_command(services, respond):
+    """Every ability of the plugin, once without each of the values it needs, and as the step for child processes when
+    nobody knows the GUID of the process. The agent gets no command that looks for "None"."""
+    data_svc = services['data_svc']
+    for filename in ABILITY_FILES:
+        await data_svc.load_ability_file(filename, BaseWorld.Access.BLUE)
+    response_svc, unknown, children = ResponseService(services), 0, 0
+    for ability in await data_svc.locate('abilities'):
+        for executor in ability.executors:
+            agent = await data_svc.store(_agent(executor.platform, [executor.name], 'Elevated'))
+            traits = set(re.findall(r'#{([^}\[]*)', executor.command or ''))
+            for missing in traits:
+                await response_svc.task_agent_with_step(
+                    agent, ability.ability_id, [Fact(trait=trait, value=None if trait == missing else '1') for trait in traits])
+                unknown += 1
+            if traits:
+                BaseWorld.set_config('response', 'child_process_ability', ability.ability_id)
+                await respond(agent, ability.ability_id)
+                children += 1
+            commands = [BaseWorld.decode_bytes(link.command) for link in agent.links]
+            assert not [command for command in commands if re.search(r'\bNone\b', command)], ability.ability_id
+            await data_svc.remove('agents', dict(paw=agent.paw))
+    assert unknown >= 90 and children >= 60, (unknown, children)
 
 
 async def test_every_step_gives_a_command_or_a_reason(services, respond):

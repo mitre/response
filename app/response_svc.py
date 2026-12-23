@@ -183,13 +183,15 @@ class ResponseService(BaseService):
         Task an agent with one step of the adversary: an ability ID, or a step object with its own values.
         Those values replace the facts with the same trait. A trait that the step sets only for other
         platforms gets no value, so that the agent does not run the ability with a value the step did not ask for.
-        If no command comes out of it, the log says why.
+        A fact without a value, such as the GUID of a process that nobody has found, is left out: a command with it would
+        look for "None". If no command comes out of it, the log says why.
         """
         ability_id, step_facts = getattr(step, 'ability_id', step), {}
         if not isinstance(step, str):
             step_facts = {v['trait']: None for values in step.values.values() for v in values}
             step_facts.update({v['trait']: Fact(trait=v['trait'], value=v['value']) for v in step.values.get(agent.platform, [])})
             facts = [fact for fact in step_facts.values() if fact] + [fact for fact in facts if fact.trait not in step_facts]
+        facts = [fact for fact in facts if fact.value is not None]
         links = await self.rest_svc.task_agent_with_ability(paw=agent.paw, ability_id=ability_id,
                                                             obfuscator='plain-text', facts=facts)
         if not links:
