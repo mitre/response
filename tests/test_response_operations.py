@@ -2,18 +2,25 @@
 
 Run from the caldera root, e.g. ``python -m pytest plugins/response/tests``.
 """
+import asyncio
 import copy
 import os
 import pickle
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from app.objects.c_ability import Ability
 from app.objects.c_adversary import Adversary, DEFAULT_OBJECTIVE_ID
 from app.objects.c_agent import Agent
+from app.objects.c_obfuscator import Obfuscator
 from app.objects.c_objective import Objective
 from app.objects.c_planner import Planner
+from app.objects.secondclass.c_executor import Executor
+from app.objects.secondclass.c_link import Link
 from app.service.contact_svc import ContactService
 from app.service.data_svc import DataService
+from app.service.knowledge_svc import KnowledgeService
 from app.service.rest_svc import RestService
 from app.utility.base_service import BaseService
 from app.utility.base_world import BaseWorld
@@ -38,6 +45,12 @@ async def services(monkeypatch):
     await data_svc.load_yaml_file(Adversary, os.path.join(ADVERSARIES_DIR, '%s.yml' % adversary_id),
                                   BaseWorld.Access.BLUE)
     return BaseService.get_services()
+
+
+@pytest.fixture
+def no_waits(monkeypatch):
+    sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, 'sleep', lambda delay, *args: sleep(0, *args))
 
 
 def _agent(paw, group):
@@ -120,3 +133,56 @@ async def test_hidden_operation_keeps_blue_agents_after_save_and_restore(service
     await restored.update_operation_agents(services)
 
     assert _paws(restored) == {'bluepaw'}
+
+
+async def _respond(services, limits, decide=None):
+    """Answer one process while the blue agent asks for work. Returns the visible operation and the ids of the commands the agent got."""
+    data_svc, contact_svc = services['data_svc'], services['contact_svc']
+    BaseWorld.apply_config('main', {'app.contact.http': 'http://127.0.0.1:8888', 'plugins': []})
+    data_svc.add_service('event_svc', MagicMock(fire_event=AsyncMock()))
+    KnowledgeService()
+    await data_svc.store(Obfuscator(name='plain-text', description='', module='app.obfuscators.plain_text'))
+    for obj in await data_svc.locate('objectives'):
+        obj.limits = limits
+    for i in range(3):
+        await data_svc.store(Ability(ability_id=str(i), name=str(i), tactic='test', access=BaseWorld.Access.BLUE,
+                                     executors=[Executor(name='psh', platform='windows', command='run %d' % i)]))
+    await data_svc.store(Adversary(adversary_id='steps', name='steps', atomic_ordering=['0', '1', '2']))
+    BaseWorld.set_config('response', 'adversary', 'steps')
+    blue = await data_svc.store(_agent('bluepaw', 'blue'))
+    red = await data_svc.store(_agent('redpaw', 'red'))
+    response_svc, given = ResponseService(services), []
+    response = asyncio.ensure_future(response_svc.respond_to_pid('42', red, 'visible'))
+    for _ in range(300):
+        await asyncio.sleep(0)
+        for link in blue.links if decide else ():
+            decide(link)
+        for instruction in await contact_svc._get_instructions(blue):
+            given.append(instruction.id)
+            link = next(link for link in blue.links if link.unique == instruction.id)
+            link.status, link.finish, link.facts = 0, link.get_current_timestamp(), [None]
+        if response.done():
+            break
+    assert response.done(), 'The response waits for ever.'
+    response.result()
+    return response_svc.ops['visible'], given
+
+
+@pytest.mark.parametrize('limits, steps', [({}, 3), (dict(max_steps=1), 1), (dict(max_minutes=0), 0), (None, 0)])
+async def test_response_keeps_to_the_limits_of_the_objective(services, no_waits, limits, steps):
+    operation, given = await _respond(services, limits)
+    assert len(operation.chain) == 3
+    assert [link.unique for link in operation.chain if not link.refused] == given
+    assert len(given) == steps
+
+
+async def test_response_does_not_wait_for_a_command_that_is_ignored(services, no_waits):
+    """Every state in which nobody waits for a command, not only the one that a limit gives."""
+    states = [status for status in Link.states.fget(Link).values() if Link(command='', paw='', status=status, ability=None, executor=None).can_ignore()]
+    assert len(states) >= 2
+    for status in states:
+        def decide(link):
+            link.status = status if not link.collect else link.status
+        operation, given = await _respond(services, {}, decide)
+        assert not given
+        assert operation.chain and not any(link.finish for link in operation.chain)

@@ -329,7 +329,7 @@ class ResponseService(BaseService):
     @staticmethod
     async def wait_for_link_completion(links, agent):
         for link in links:
-            while not link.finish or link.can_ignore():
+            while not (link.finish or link.can_ignore()):
                 await asyncio.sleep(3)
                 if not agent.trusted:
                     break
