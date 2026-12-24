@@ -18,7 +18,7 @@ import re
 import sys
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -36,6 +36,7 @@ from app.objects.secondclass.c_link import Link
 from app.service.app_svc import AppService
 from app.service.contact_svc import ContactService
 from app.service.data_svc import DataService
+from app.service.event_svc import EventService
 from app.service.knowledge_svc import KnowledgeService
 from app.service.learning_svc import LearningService
 from app.service.rest_svc import RestService
@@ -164,7 +165,9 @@ async def _prepare_response(services, limits):
     data_svc = services['data_svc']
     BaseWorld.apply_config('main', {'app.contact.http': 'http://127.0.0.1:8888', 'plugins': []})
     BaseWorld.apply_config('agents', dict(untrusted_timer=90))
-    data_svc.add_service('event_svc', MagicMock(fire_event=AsyncMock()))
+    services['contact_svc'].contacts.append(SimpleNamespace(name='websocket', handler=Handler(services)))
+    EventService().fire_event = AsyncMock()
+    await ResponseService.register_handler(services['event_svc'])
     KnowledgeService()
     await data_svc.store(Obfuscator(name='plain-text', description='', module='app.obfuscators.plain_text'))
     for obj in await data_svc.locate('objectives'):
@@ -312,13 +315,15 @@ async def _load_abilities(services):
 
 
 async def _tell_plugin(services, agent, link_id='1'):
-    """An agent finished a command, and core tells the plugin, also what core does with an error of the plugin."""
-    core = Handler(services)
-    core.handles.append(SimpleNamespace(tag='link/completed', run=handle_link_completed))
+    """An agent finished a command, and core tells the plugin, also what core does with an error of the plugin. The listener is
+    the one that core made for the plugin, so that it has all that core asks of one."""
+    core = (await services['contact_svc'].get_contact('websocket')).handler
+    listener, = core.handles
+    request = SimpleNamespace(path='/' + listener.tag, headers=dict(Authorization=listener.authorization))
     event = json.dumps(dict(agent=dict(paw=agent.paw), pid=PID, link_id=link_id, access=agent.access.value))
     token = IN_RESPONSE.set(True)
     try:
-        await core.handle(SimpleNamespace(request=SimpleNamespace(path='/link/completed'), recv=AsyncMock(return_value=event)))
+        await core.handle(SimpleNamespace(request=request, recv=AsyncMock(return_value=event)))
     finally:
         IN_RESPONSE.reset(token)
 
