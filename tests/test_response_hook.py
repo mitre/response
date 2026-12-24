@@ -78,3 +78,32 @@ class TestSettingsOfCore:
         BaseWorld._app_configuration['agents']['deployments'] = agents
         await hook.destroy(services)
         assert not BaseWorld.get_config(name='agents', prop='deployments')
+
+
+class TestStartWithoutSettings:
+    """An administrator can leave a setting of core without a value, or a whole file with nothing but comments."""
+
+    @staticmethod
+    def _spy(monkeypatch):
+        """Note each setting of core that the plugin reads."""
+        read, get_config = set(), BaseWorld.get_config
+
+        def spy(prop=None, name=None):
+            if name != 'response':
+                read.add((name or 'main', prop))
+            return get_config(prop=prop, name=name)
+        monkeypatch.setattr(BaseWorld, 'get_config', staticmethod(spy))
+        return read
+
+    async def test_each_setting_that_the_plugin_reads_can_be_empty(self, core_settings, services, monkeypatch):
+        read, shipped = self._spy(monkeypatch), copy.deepcopy(BaseWorld._app_configuration)
+        await start(services)
+        await hook.destroy(services)
+        assert read
+        for section, name in sorted(read):
+            for settings in ({}, {name: None}, {name: []}):
+                monkeypatch.setattr(BaseWorld, '_app_configuration', dict(copy.deepcopy(shipped), **{section: settings}))
+                await start(services)
+                assert BaseWorld.get_config(name='agents', prop='deployments').count(hook.ELASTICAT_ABILITY) == 1
+                await hook.destroy(services)
+                assert hook.ELASTICAT_ABILITY not in BaseWorld.get_config(name='agents', prop='deployments')
