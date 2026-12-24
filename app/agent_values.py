@@ -10,13 +10,14 @@ from functools import wraps
 WHOLE_NUMBER = re.compile(r'[0-9]{1,20}')  # one of 64 bits has at most 20 digits
 PROCESS_GUID = re.compile(r'[0-9A-Za-z-]{1,128}={0,2}')  # the GUID of Sysmon, or the Base64 text that others write into Elasticsearch
 PROCESS_ID_TRAIT = 'host.process.id'
+TIME_RANGE_TRAIT = 'sysmon.time.range'
 FORMS = {
     PROCESS_ID_TRAIT: WHOLE_NUMBER,
     'host.process.childid': WHOLE_NUMBER,
     'host.pid.unauthorized': WHOLE_NUMBER,
     'host.port.unauthorized': WHOLE_NUMBER,
     'remote.port.unauthorized': WHOLE_NUMBER,
-    'sysmon.time.range': WHOLE_NUMBER,
+    TIME_RANGE_TRAIT: WHOLE_NUMBER,
     'host.process.guid': PROCESS_GUID,
     'host.process.parentguid': PROCESS_GUID,
     'investigate.process.guid': PROCESS_GUID,

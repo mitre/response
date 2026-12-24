@@ -16,8 +16,10 @@ from app.objects.c_source import Source
 from app.objects.secondclass.c_result import Result
 from app.utility.base_planning_svc import BasePlanningService
 from app.utility.base_service import BaseService
-from plugins.response.app.agent_values import PROCESS_ID_TRAIT, has_form
+from plugins.response.app.agent_values import PROCESS_ID_TRAIT, TIME_RANGE_TRAIT, has_form
 from plugins.response.app.c_processtree import ProcessTree
+
+DEFAULT_SEARCH_TIME_RANGE = 600000  # in milliseconds, for a configuration without a valid search_time_range_msecs
 
 
 async def process_elasticsearch_result(data, services):
@@ -69,7 +71,7 @@ class ResponseService(BaseService):
         self.child_process_ability_id = None
         self.collect_guid_ability_id = None
         self.abilities = []
-        self.search_time_range = 600000
+        self.search_time_range = DEFAULT_SEARCH_TIME_RANGE
         self.ops = dict()
 
     @check_authorization
@@ -175,7 +177,7 @@ class ResponseService(BaseService):
 
     async def run_abilities_on_agent(self, blue_agent, red_agent_pid, original_pid, op_type):
         facts = [Fact(trait='host.process.id', value=original_pid),
-                 Fact(trait='sysmon.time.range', value=self.search_time_range)]
+                 Fact(trait=TIME_RANGE_TRAIT, value=self.search_time_range)]
         links = []
         relationships = []
         for step in self.abilities:
@@ -267,7 +269,7 @@ class ResponseService(BaseService):
         while parent_guids and count <= depth:
             for pguid in parent_guids:
                 facts = [Fact(trait='host.process.guid', value=pguid),
-                         Fact(trait='sysmon.time.range', value=self.search_time_range)]
+                         Fact(trait=TIME_RANGE_TRAIT, value=self.search_time_range)]
                 links = await self.task_agent_with_step(blue_agent, step, facts)
                 await self.save_to_operation(links, op_type)
                 await self.wait_for_link_completion(links, blue_agent)
@@ -388,9 +390,21 @@ class ResponseService(BaseService):
         if not adversaries:
             self.log.warning('No automatic response: the adversary %s that is set for it does not exist', blue_adversary)
         self.adversary = adversaries[0]
-        self.search_time_range = self.get_config(prop='search_time_range_msecs', name='response')
+        self.search_time_range = self._get_search_time_range(self.get_config(prop='search_time_range_msecs', name='response'))
         self.child_process_ability_id = self.get_config(prop='child_process_ability', name='response')
         self.collect_guid_ability_id = self.get_config(prop='collect_guid_ability', name='response')
+
+    def _get_search_time_range(self, setting):
+        """The commands need a whole number. A user can write the setting in another way, such as 6e5 or 600000.0."""
+        try:
+            time_range = int(float(setting))
+        except (TypeError, ValueError, OverflowError):
+            time_range = None
+        if not time_range or not has_form(TIME_RANGE_TRAIT, time_range):
+            self.log.warning('search_time_range_msecs is %s in the configuration of this plugin and not a number above 0. The search uses %s.',
+                             setting, DEFAULT_SEARCH_TIME_RANGE)
+            return DEFAULT_SEARCH_TIME_RANGE
+        return time_range
 
     async def _save_configurations(self):
         with open('plugins/response/conf/response.yml', 'w') as config:

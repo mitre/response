@@ -552,6 +552,33 @@ async def test_a_command_holds_only_values_with_their_form(services, no_waits, c
     assert other not in caplog.text
 
 
+async def _get_commands(services, **given):
+    return [BaseWorld.decode_bytes(link.command) for link in await _respond_with_shipped_adversary(services, _process(STARTED, RED_AGENT), **given)]
+
+
+@pytest.mark.parametrize('pid', [int(PID), ' %s\r\n' % PID], ids=repr)
+async def test_the_response_is_the_same_however_the_process_id_is_written(services, no_waits, pid):
+    await _prepare_shipped_adversary(services)
+    expected = await _get_commands(services)
+    assert len(expected) > len(FAMILY)
+    assert await _get_commands(services, pid=pid) == expected
+
+
+async def test_the_response_is_the_same_however_the_time_range_is_written(services, no_waits, caplog):
+    """A user sets it. With a setting that is no number the default is used, and the log says so."""
+    await _prepare_shipped_adversary(services)
+    expected, time_range = await _get_commands(services), BaseWorld.get_config('search_time_range_msecs', 'response')
+    for setting in (float(time_range), '%e' % time_range, ' %d ' % time_range):
+        BaseWorld.get_config(name='response')['search_time_range_msecs'] = setting
+        assert await _get_commands(services) == expected, setting
+    assert not [line for line in caplog.messages if 'search_time_range_msecs' in line]
+    for setting in (None, '', 'ten minutes', [600000], 0, -1, 0.1, 'inf', 'nan'):
+        BaseWorld.get_config(name='response')['search_time_range_msecs'] = setting
+        caplog.clear()
+        assert await _get_commands(services) == expected, setting
+        assert [line for line in caplog.messages if 'search_time_range_msecs is %s ' % setting in line]
+
+
 async def test_response_goes_on_when_another_process_is_the_parent(services, no_waits):
     """The child processes are the last step. It needs only the GUID of the process that the red agent started."""
     await _prepare_shipped_adversary(services)
