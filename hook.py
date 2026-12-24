@@ -42,16 +42,14 @@ def _register_agent(ability_id):
     Registers an agent with caldera -- the agent's launch commands and variations
      will be displayed in the 'Deploy Agent' modal of the web interface.
     """
-    BaseWorld.set_config(name='agents', prop='deployments', value=list({*_get_deployments(), ability_id}))
+    agents = set(BaseWorld.get_config(name='agents', prop='deployments') or [])
+    agents.add(ability_id)
+    BaseWorld.set_config(name='agents', prop='deployments', value=list(agents))
 
 
 def _unregister_agent(ability_id):
     """
     Takes an agent out of the 'Deploy Agent' modal again. Does nothing when it is not there.
     """
-    BaseWorld.set_config(name='agents', prop='deployments', value=[agent for agent in _get_deployments() if agent != ability_id])
-
-
-def _get_deployments():
-    """The abilities that the 'Deploy Agent' modal offers. The setting has no value when nobody has given it one."""
-    return BaseWorld.get_config(name='agents', prop='deployments') or []
+    agents = [agent for agent in BaseWorld.get_config(name='agents', prop='deployments') or [] if agent != ability_id]
+    BaseWorld.set_config(name='agents', prop='deployments', value=agents)

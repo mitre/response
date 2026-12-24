@@ -32,18 +32,18 @@ def has_form(trait, value):
 def only_with_form(parse):
     """For parse() of a parser: leave out what does not have the form of its trait. The values that the command was given stay."""
     @wraps(parse)
-    def parse_with_form(parser, blob):
-        given = [(fact.trait, fact.value) for fact in parser.used_facts]
+    def parse_with_form(self, blob):
+        given = [(fact.trait, fact.value) for fact in self.used_facts]
 
         def is_taken(fact):
             return not fact or (fact.trait, fact.value) in given or has_form(fact.trait, fact.value)
 
-        found = parse(parser, blob)
+        found = parse(self, blob)
         taken = [relationship for relationship in found if is_taken(relationship.source) and is_taken(relationship.target)]
         if len(taken) < len(found):
             left_out = {fact.trait for relationship in found for fact in (relationship.source, relationship.target) if not is_taken(fact)}
             logging.getLogger('response_parser').warning('%d results of a command left out: no valid value for %s',
                                                          len(found) - len(taken), ', '.join(sorted(left_out)))
-        parser.used_facts[:] = [fact for fact in parser.used_facts if is_taken(fact)]
+        self.used_facts[:] = [fact for fact in self.used_facts if is_taken(fact)]
         return taken
     return parse_with_form
