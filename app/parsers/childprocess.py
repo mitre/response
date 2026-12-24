@@ -3,10 +3,12 @@ import re
 from app.objects.secondclass.c_fact import Fact
 from app.objects.secondclass.c_relationship import Relationship
 from app.utility.base_parser import BaseParser
+from plugins.response.app.agent_values import only_with_form
 
 
 class Parser(BaseParser):
 
+    @only_with_form
     def parse(self, blob):
         relationships = []
         all_facts = self.used_facts

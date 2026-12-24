@@ -16,6 +16,7 @@ from app.objects.c_source import Source
 from app.objects.secondclass.c_result import Result
 from app.utility.base_planning_svc import BasePlanningService
 from app.utility.base_service import BaseService
+from plugins.response.app.agent_values import PROCESS_ID_TRAIT, has_form
 from plugins.response.app.c_processtree import ProcessTree
 
 
@@ -47,7 +48,11 @@ async def respond_to_link(data, services):
 
     agent = await data_svc.locate('agents', match=dict(paw=paw, access=data_svc.Access.RED))
     if agent:
-        pid = data['pid']
+        pid = str(data['pid']).strip()
+        if not has_form(PROCESS_ID_TRAIT, pid):
+            services.get('response_svc').log.warning('No automatic response to command %s: what agent %s reported as its process ID '
+                                                     'is not a whole number', data['link_id'], paw)
+            return
         op_type = 'hidden' if BaseService.Access(data.get('access')) == BaseService.Access.HIDDEN else 'visible'
         return await services.get('response_svc').respond_to_pid(pid, agent[0], op_type)
 
@@ -199,9 +204,10 @@ class ResponseService(BaseService):
         Those values replace the facts with the same trait. A trait that the step sets only for other
         platforms gets no value, so that the agent does not run the ability with a value the step did not ask for.
         A fact without a value, such as the GUID of a process that nobody has found, is left out: a command with it would
-        look for "None". If no command comes out of it, the log says why.
+        look for "None". So is one that does not have the form of its trait. If no command comes out of it, the log says why.
         """
         ability_id, step_facts = getattr(step, 'ability_id', step), {}
+        facts = [fact for fact in facts if has_form(fact.trait, fact.value)]
         if not isinstance(step, str):
             step_facts = {v['trait']: None for values in step.values.values() for v in values}
             step_facts.update({v['trait']: Fact(trait=v['trait'], value=v['value']) for v in step.values.get(agent.platform, [])})

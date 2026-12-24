@@ -24,6 +24,7 @@ from app.service.rest_svc import RestService
 from app.utility.base_planning_svc import BasePlanningService
 from app.utility.base_service import BaseService
 from app.utility.base_world import BaseWorld
+from plugins.response.app.agent_values import FORMS
 from plugins.response.app.response_svc import ResponseService
 
 PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -144,12 +145,13 @@ class TestReasons:
 
 
 async def test_a_value_that_is_not_known_is_in_no_command(services, respond):
-    """Every ability of the plugin, once without each of the values it needs, and as the step for child processes when
-    nobody knows the GUID of the process. The agent gets no command that looks for "None"."""
+    """Every ability of the plugin, once without each of the values it needs, once with a value that does not have the form of
+    its trait, and as the step for child processes when nobody knows the GUID of the process. The agent gets no command that
+    looks for "None"."""
     data_svc = services['data_svc']
     for filename in ABILITY_FILES:
         await data_svc.load_ability_file(filename, BaseWorld.Access.BLUE)
-    response_svc, unknown, children = ResponseService(services), 0, 0
+    response_svc, unknown, unfit, children = ResponseService(services), 0, 0, 0
     for ability in await data_svc.locate('abilities'):
         for executor in ability.executors:
             agent = await data_svc.store(_agent(executor.platform, [executor.name], 'Elevated'))
@@ -158,6 +160,10 @@ async def test_a_value_that_is_not_known_is_in_no_command(services, respond):
                 await response_svc.task_agent_with_step(
                     agent, ability.ability_id, [Fact(trait=trait, value=None if trait == missing else '1') for trait in traits])
                 unknown += 1
+                if missing in FORMS:
+                    assert not await response_svc.task_agent_with_step(
+                        agent, ability.ability_id, [Fact(trait=trait, value='1.1' if trait == missing else '1') for trait in traits])
+                    unfit += 1
             if traits:
                 BaseWorld.set_config('response', 'child_process_ability', ability.ability_id)
                 await respond(agent, ability.ability_id)
@@ -165,7 +171,7 @@ async def test_a_value_that_is_not_known_is_in_no_command(services, respond):
             commands = [BaseWorld.decode_bytes(link.command) for link in agent.links]
             assert not [command for command in commands if re.search(r'\bNone\b', command)], ability.ability_id
             await data_svc.remove('agents', dict(paw=agent.paw))
-    assert unknown >= 90 and children >= 60, (unknown, children)
+    assert unknown >= 90 and unfit >= 40 and children >= 60, (unknown, unfit, children)
 
 
 async def test_every_step_gives_a_command_or_a_reason(services, respond):

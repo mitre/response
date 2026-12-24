@@ -15,6 +15,7 @@ import logging
 import os
 import pickle
 import re
+import string
 import sys
 from datetime import timedelta
 from types import SimpleNamespace
@@ -40,8 +41,10 @@ from app.service.event_svc import EventService
 from app.service.knowledge_svc import KnowledgeService
 from app.service.learning_svc import LearningService
 from app.service.rest_svc import RestService
+from app.utility.base_planning_svc import BasePlanningService
 from app.utility.base_service import BaseService
 from app.utility.base_world import BaseWorld
+from plugins.response.app.agent_values import FORMS
 from plugins.response.app.response_svc import ResponseService, handle_link_completed
 
 PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -314,13 +317,13 @@ async def _load_abilities(services):
     await services['data_svc'].apply('processtrees')
 
 
-async def _tell_plugin(services, agent, link_id='1'):
+async def _tell_plugin(services, agent, link_id='1', pid=PID):
     """An agent finished a command, and core tells the plugin, also what core does with an error of the plugin. The listener is
     the one that core made for the plugin, so that it has all that core asks of one."""
     core = (await services['contact_svc'].get_contact('websocket')).handler
     listener, = core.handles
     request = SimpleNamespace(path='/' + listener.tag, headers=dict(Authorization=listener.authorization))
-    event = json.dumps(dict(agent=dict(paw=agent.paw), pid=PID, link_id=link_id, access=agent.access.value))
+    event = json.dumps(dict(agent=dict(paw=agent.paw), pid=pid, link_id=link_id, access=agent.access.value))
     token = IN_RESPONSE.set(True)
     try:
         await core.handle(SimpleNamespace(request=request, recv=AsyncMock(return_value=event)))
@@ -359,6 +362,37 @@ async def test_the_log_says_that_the_adversary_is_empty(services, no_waits, capl
     adversary.atomic_ordering = []
     await _tell_plugin(services, red)
     assert [line for line in caplog.messages if adversary.adversary_id in line and 'has no abilities' in line]
+
+
+async def _get_blue_agent(services):
+    return (await services['data_svc'].locate('agents', dict(paw='bluepaw')))[0]
+
+
+@pytest.mark.parametrize('pid', ['', ' ', 'text', '42 43', '42\n43', '4.2', '-1', '0x2a', '4%s2' % string.punctuation, '4' * 1000, None, True, 4.2, [42], {}], ids=repr)
+async def test_no_response_to_a_process_id_that_is_not_a_whole_number(services, monkeypatch, caplog, pid):
+    """The log names the command and the agent. It does not repeat what the agent sent."""
+    _, red = await _prepare_response(services, {})
+    monkeypatch.setattr(ResponseService, 'wait_for_link_completion', AsyncMock())
+    ResponseService(services)
+    caplog.set_level(LOG_LEVEL)
+    await _tell_plugin(services, red, link_id='abc', pid=pid)
+    assert not (await _get_blue_agent(services)).links and not services['data_svc'].ram['operations']
+    line, = caplog.records
+    assert line.levelno == logging.WARNING and not line.exc_info
+    assert 'command abc' in line.getMessage() and red.paw in line.getMessage() and 'not a whole number' in line.getMessage()
+    assert not str(pid).strip() or str(pid) not in line.getMessage()
+
+
+@pytest.mark.parametrize('pid', [PID, int(PID), ' %s\r\n' % PID, '0', str(2 ** 64 - 1)], ids=repr)
+async def test_response_to_a_whole_number(services, monkeypatch, caplog, pid):
+    """An agent sends it as a number or as text."""
+    _, red = await _prepare_response(services, {})
+    monkeypatch.setattr(ResponseService, 'wait_for_link_completion', AsyncMock())
+    ResponseService(services)
+    caplog.set_level(LOG_LEVEL)
+    await _tell_plugin(services, red, pid=pid)
+    assert [link.pin for link in (await _get_blue_agent(services)).links] == [int(pid)] * 3
+    assert not caplog.records
 
 
 def _guid(pid, time=1):
@@ -441,11 +475,11 @@ def _children(family, guid):
     return [line for child, parent in family.items() if parent == guid for line in _process(child, parent)]
 
 
-async def _respond_with_shipped_adversary(services, output, family=FAMILY, find=_children):
+async def _respond_with_shipped_adversary(services, output, family=FAMILY, find=_children, pid=PID):
     """The blue agent reports this output for its first command, and find(family, GUID) for each command that asks for the
     children of a process. Core reads it with the parsers of the abilities. Returns the links of the blue agent."""
     blue, red = await _start_again(services)
-    response = asyncio.ensure_future(_tell_plugin(services, red))
+    response = asyncio.ensure_future(_tell_plugin(services, red, pid=pid))
     for _ in range(ROUNDS):
         await asyncio.sleep(0)
         for instruction in await services['contact_svc']._get_instructions(blue):
@@ -486,6 +520,36 @@ async def test_every_step_gives_a_command_or_a_reason_whatever_the_agent_reports
     caplog.set_level(LOG_LEVEL)
     await _prepare_shipped_adversary(services)
     await _check_every_step(services, await _respond_with_shipped_adversary(services, output), caplog)
+
+
+def _fits(link):
+    """True if the command is the one of its ability, with a value of the right form at each place."""
+    text = link.executor.command.replace('\n', '')
+    parts = re.split(BasePlanningService.re_variable, text)
+    pattern = ''.join(FORMS[part].pattern if number % 2 else re.escape(part) for number, part in enumerate(parts))
+    return re.fullmatch(pattern, BaseWorld.decode_bytes(link.command))
+
+
+@pytest.mark.parametrize('place, of_child', [('pid', False), *itertools.product([line.split(':')[0] for line in _process(STARTED, RED_AGENT)], [False, True])])
+async def test_a_command_holds_only_values_with_their_form(services, no_waits, caplog, place, of_child):
+    """Whatever the red agent or the blue agent reports at one place, for the process itself or for its child processes."""
+    caplog.set_level(LOG_LEVEL)
+    await _prepare_shipped_adversary(services)
+    await _search_before_other_steps(services)
+    other = 'a%sb' % string.punctuation
+
+    def change(lines):
+        return [re.sub(r'(?<=: )({?)[^}]*(}?)$', lambda match: match[1] + other + match[2], line) if line.startswith(place + ':') else line for line in lines]
+
+    def find(family, guid):
+        return change(_children(family, guid)) if of_child else _children(family, guid)
+
+    output = _process(STARTED, RED_AGENT)
+    links = await _respond_with_shipped_adversary(services, output if of_child else change(output), find=find, pid=other if place == 'pid' else PID)
+    assert not [BaseWorld.decode_bytes(link.command) for link in links if not _fits(link)]
+    assert not links if place == 'pid' else links
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR], caplog.text
+    assert other not in caplog.text
 
 
 async def test_response_goes_on_when_another_process_is_the_parent(services, no_waits):
