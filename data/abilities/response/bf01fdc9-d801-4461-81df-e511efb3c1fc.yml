@@ -8,19 +8,15 @@
   repeatable: False
   platforms:
     linux:
-      sh:
+      sh: &cmd
         command: |
-          directory="#{directory.sensitive.path}";
-          mkdir -p $directory;
-          rm -r ${directory}/*;
-          tar -xzf /tmp/sensitive_file_backups/#{directory.sensitive.backup} -C $directory;
+          backup=${0+#{directory.sensitive.backup}};
+          directory=${0+#{directory.sensitive.path}};
+          mkdir -p -- "$directory" && rm -r -- "$directory"/*;
+          tar -xzf "/tmp/sensitive_file_backups/$backup" -C "$directory";
     darwin:
       sh:
-        command: |
-          directory="#{directory.sensitive.path}";
-          mkdir -p $directory;
-          rm -r ${directory}/*;
-          tar -xzf /tmp/sensitive_file_backups/#{directory.sensitive.backup} -C $directory;
+        *cmd
     windows:
       psh:
         command: |

@@ -162,7 +162,7 @@ async def test_a_value_that_is_not_known_is_in_no_command(services, respond):
                 unknown += 1
                 if missing in FORMS:
                     assert not await response_svc.task_agent_with_step(
-                        agent, ability.ability_id, [Fact(trait=trait, value='1.1' if trait == missing else '1') for trait in traits])
+                        agent, ability.ability_id, [Fact(trait=trait, value='1.1\u201d' if trait == missing else '1') for trait in traits])
                     unfit += 1
             if traits:
                 BaseWorld.set_config('response', 'child_process_ability', ability.ability_id)

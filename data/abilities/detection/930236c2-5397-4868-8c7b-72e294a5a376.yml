@@ -10,9 +10,10 @@
     linux:
       sh:
         command: |
-          filepath="#{file.sensitive.path}";
-          if [ ! -f $filepath ] || [ "$(sha256sum $filepath | cut -d' ' -f1)" != "#{file.sensitive.hash}" ];
-            then echo $filepath;
+          filepath=${0+#{file.sensitive.path}};
+          hash=${0+#{file.sensitive.hash}};
+          if [ ! -f "$filepath" ] || [ "$(sha256sum "$filepath" | cut -d' ' -f1)" != "$hash" ];
+            then printf '%s\n' "$filepath";
           fi
         parsers:
           plugins.stockpile.app.parsers.basic:
@@ -22,9 +23,10 @@
     darwin:
       sh:
         command: |
-          filepath="#{file.sensitive.path}";
-          if [ ! -f $filepath ] || [ "$(shasum -a 256 $filepath | cut -d' ' -f1)" != "#{file.sensitive.hash}" ];
-            then echo $filepath;
+          filepath=${0+#{file.sensitive.path}};
+          hash=${0+#{file.sensitive.hash}};
+          if [ ! -f "$filepath" ] || [ "$(shasum -a 256 "$filepath" | cut -d' ' -f1)" != "$hash" ];
+            then printf '%s\n' "$filepath";
           fi
         parsers:
           plugins.stockpile.app.parsers.basic:
@@ -34,7 +36,7 @@
     windows:
       psh:
         command: |
-          if (-not (Test-Path -PathType Leaf #{file.sensitive.path}) -or (Get-FileHash #{file.sensitive.path}).Hash -ne "#{file.sensitive.hash}") { echo #{file.sensitive.path} }
+          if (-not (Test-Path -PathType Leaf "#{file.sensitive.path}") -or (Get-FileHash "#{file.sensitive.path}").Hash -ne "#{file.sensitive.hash}") { echo "#{file.sensitive.path}" }
         parsers:
           plugins.stockpile.app.parsers.basic:
             - source: file.sensitive.path

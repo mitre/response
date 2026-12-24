@@ -2,27 +2,36 @@
 
 Core makes a value fit for the program that runs the command. Some places in a command take only a number or the ID of a
 process, whatever the program is. The traits that stand there have a form here, and a value without this form is left out.
+
+Any other text goes into a command like this, and tests/test_response_agent_values.py checks it for every ability:
+- sh: name=${0+#{trait}}; and then "$name". The variable holds the text as the agent has reported it.
+- PowerShell: "#{trait}" as an argument.
 """
 import logging
 import re
 from functools import wraps
 
+from plugins.response.app.requirements import source_fact
+
 WHOLE_NUMBER = re.compile(r'[0-9]{1,20}')  # one of 64 bits has at most 20 digits
-PROCESS_GUID = re.compile(r'[0-9A-Za-z-]{1,128}={0,2}')  # the GUID of Sysmon, or the Base64 text that others write into Elasticsearch
+PROCESS_GUID = re.compile(r'[0-9A-Za-z+/_-]{1,128}={0,2}')  # the GUID of Sysmon, or the Base64 text that others write into Elasticsearch
+TEXT = re.compile('[^\u201c-\u201e]+')  # without typographic quotes, because not every program reads them as a part of the text
 PROCESS_ID_TRAIT = 'host.process.id'
 TIME_RANGE_TRAIT = 'sysmon.time.range'
 FORMS = {
-    PROCESS_ID_TRAIT: WHOLE_NUMBER,
-    'host.process.childid': WHOLE_NUMBER,
-    'host.pid.unauthorized': WHOLE_NUMBER,
-    'host.port.unauthorized': WHOLE_NUMBER,
-    'remote.port.unauthorized': WHOLE_NUMBER,
-    TIME_RANGE_TRAIT: WHOLE_NUMBER,
-    'host.process.guid': PROCESS_GUID,
-    'host.process.parentguid': PROCESS_GUID,
-    'investigate.process.guid': PROCESS_GUID,
-    'investigate.process.parent_guid': PROCESS_GUID,
+    **dict.fromkeys((PROCESS_ID_TRAIT, 'host.process.childid', 'host.pid.unauthorized', 'host.port.unauthorized', 'remote.port.unauthorized',
+                     TIME_RANGE_TRAIT), WHOLE_NUMBER),
+    **dict.fromkeys(('host.process.guid', 'host.process.parentguid', 'investigate.process.guid', 'investigate.process.parent_guid'), PROCESS_GUID),
+    **dict.fromkeys(('directory.sensitive.backup', 'directory.sensitive.hash', 'directory.sensitive.path', 'file.backup.name', 'file.malicious.hash',
+                     'file.search.directory', 'file.sensitive.hash', 'file.sensitive.path', 'host.malicious.file', 'host.new.schtask',
+                     'remote.suspicious.url'), TEXT),
 }
+
+
+def get_traits_from_user(ability):
+    """The traits that the requirements of an ability allow only from the fact source. A user may mean more than one thing with
+    such a value, for example every file of a kind."""
+    return {match['source'] for requirement in ability.requirements if requirement.module == source_fact.__name__ for match in requirement.relationship_match}
 
 
 def has_form(trait, value):

@@ -10,7 +10,7 @@
     windows:
       psh:
         command: |
-          Unregister-ScheduledTask -TaskName #{host.new.schtask} -Confirm:$false
+          Unregister-ScheduledTask -TaskName "#{host.new.schtask}" -Confirm:$false
   requirements:
     - plugins.stockpile.app.requirements.paw_provenance:
         - source: host.new.schtask

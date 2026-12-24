@@ -8,7 +8,7 @@ class Parser(BaseParser):
     """
     Expects info to be given in the following format:
     ** source>target
-    where source is the key and target is the value.
+    where source is the key and target is the value. The target is everything after the first >.
 
     Saves the following relationship
     - source: filepath
@@ -21,9 +21,7 @@ class Parser(BaseParser):
         relationships = []
         for match in self.line(blob.strip()):
             for mp in self.mappers:
-                strings = match.split('>')
-                source = strings[0].strip()
-                target = strings[1].strip()
+                source, target = (text.strip() for text in match.split('>', 1))
                 relationships.append(
                     Relationship(source=Fact(mp.source, source),
                                  edge=mp.edge,

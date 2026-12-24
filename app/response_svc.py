@@ -16,7 +16,7 @@ from app.objects.c_source import Source
 from app.objects.secondclass.c_result import Result
 from app.utility.base_planning_svc import BasePlanningService
 from app.utility.base_service import BaseService
-from plugins.response.app.agent_values import PROCESS_ID_TRAIT, TIME_RANGE_TRAIT, has_form
+from plugins.response.app.agent_values import PROCESS_ID_TRAIT, TIME_RANGE_TRAIT, get_traits_from_user, has_form
 from plugins.response.app.c_processtree import ProcessTree
 
 DEFAULT_SEARCH_TIME_RANGE = 600000  # in milliseconds, for a configuration without a valid search_time_range_msecs
@@ -206,10 +206,13 @@ class ResponseService(BaseService):
         Those values replace the facts with the same trait. A trait that the step sets only for other
         platforms gets no value, so that the agent does not run the ability with a value the step did not ask for.
         A fact without a value, such as the GUID of a process that nobody has found, is left out: a command with it would
-        look for "None". So is one that does not have the form of its trait. If no command comes out of it, the log says why.
+        look for "None". So is one that does not have the form of its trait, and one that the ability takes only from the user.
+        If no command comes out of it, the log says why.
         """
         ability_id, step_facts = getattr(step, 'ability_id', step), {}
-        facts = [fact for fact in facts if has_form(fact.trait, fact.value)]
+        abilities = await self.data_svc.locate('abilities', match=dict(ability_id=ability_id))
+        from_user = set().union(*(get_traits_from_user(ability) for ability in abilities))
+        facts = [fact for fact in facts if has_form(fact.trait, fact.value) and fact.trait not in from_user]
         if not isinstance(step, str):
             step_facts = {v['trait']: None for values in step.values.values() for v in values}
             step_facts.update({v['trait']: Fact(trait=v['trait'], value=v['value']) for v in step.values.get(agent.platform, [])})

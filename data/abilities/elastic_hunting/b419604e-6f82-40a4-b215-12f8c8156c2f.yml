@@ -10,7 +10,7 @@
     windows:
       elasticsearch: &cmd
         command: |
-          process.entity_id:\{#{investigate.process.parent_guid}\} AND winlog.event_id:1 AND winlog.provider_name:"Microsoft-Windows-Sysmon"
+          process.entity_id:"{#{investigate.process.parent_guid}}" AND winlog.event_id:1 AND winlog.provider_name:"Microsoft-Windows-Sysmon"
         parsers:
           plugins.response.app.parsers.ecs_sysmon:
             - source: host.process.guid

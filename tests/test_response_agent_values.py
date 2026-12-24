@@ -2,19 +2,22 @@
 
 Run from the caldera root, e.g. ``python -m pytest plugins/response/tests``.
 """
+import base64
 import copy
 import glob
 import json
 import os
 import re
+import shutil
 import string
 import subprocess
 import uuid
-from collections import defaultdict
+from collections import namedtuple
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from app.objects.c_adversary import Adversary
 from app.objects.c_agent import Agent
 from app.objects.c_obfuscator import Obfuscator
 from app.objects.secondclass.c_fact import Fact, escape_ref
@@ -25,15 +28,35 @@ from app.service.rest_svc import RestService
 from app.utility.base_planning_svc import BasePlanningService
 from app.utility.base_service import BaseService
 from app.utility.base_world import BaseWorld
-from plugins.response.app.agent_values import FORMS, PROCESS_GUID, WHOLE_NUMBER, has_form
+from plugins.response.app.agent_values import FORMS, PROCESS_GUID, TEXT, WHOLE_NUMBER, get_traits_from_user, has_form
+from plugins.response.app.response_svc import ResponseService
 
 PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 ABILITY_FILES = glob.glob(os.path.join(PLUGIN_DIR, 'data', 'abilities', '**', '*.yml'), recursive=True)
 PARSERS = {'plugins.response.app.parsers.' + os.path.splitext(os.path.basename(path))[0]
            for path in glob.glob(os.path.join(PLUGIN_DIR, 'app', 'parsers', '*.py'))}
-CRON_ABILITY = '32e563bb-ba06-4bcc-b817-fc2c434c0b66'
+FIND_CRON_JOBS, REMOVE_CRON_JOB = 'ee54384f-cfbc-4228-9dc1-cc5632307afb', '32e563bb-ba06-4bcc-b817-fc2c434c0b66'
 VARIABLE = BasePlanningService.re_variable
-END = 'END'
+HOW = 'The top of app/agent_values.py says how a value goes into a command.'
+NEW_PROGRAM = 'This command uses something new. If it takes a text as it is, add it to the list at the top of this file: %s'
+
+# How the programs read a command. The code does not tell this.
+QUOTES = {
+    'psh': {**dict.fromkeys('"\u201c\u201d\u201e', '"'), **dict.fromkeys("'\u2018\u2019\u201a\u201b", "'")},
+    'cmd': {'"': '"'},
+    'elasticsearch': {'"': '"', '/': '/'},
+}
+QUOTES['pwsh'] = QUOTES['psh']
+BRACKETS = {'(': ')', '{': '}'}
+ODD = string.punctuation + string.whitespace + ''.join(quote for quote in QUOTES['psh'] if quote not in string.punctuation)
+END = 'ENDOFVALUE'
+# What a PowerShell command with a reported text may use. The code does not tell this.
+TAKES_TEXT = {'if', 'else', 'foreach', 'echo', 'Add-Content', 'Compress-Archive', 'Copy-Item', 'Expand-Archive', 'Get-ChildItem', 'Get-FileHash',
+              'New-Item', 'Out-Null', 'Remove-Item', 'Test-Path', 'Unregister-ScheduledTask', 'Where-Object'}
+# The programs that a command for sh with a reported text may start. The first take the text as an argument, the others only do
+# something else, because they read more than a text in it. The code does not tell this.
+TAKES_ARGUMENT, OTHER_PROGRAMS = {'cp', 'crontab', 'mkdir', 'rm', 'sha256sum', 'shasum', 'tar'}, {'awk', 'cut', 'gzip'}
+SHELLS = [name for name in ('sh', 'bash', 'dash') if shutil.which(name)]
 # What a command prints so that the parser finds this value at each place where it looks for one. The code does not tell this.
 OUTPUTS = {
     'plugins.response.app.parsers.basic_strip': str,
@@ -75,80 +98,227 @@ def _traits(text):
     return [variable.split('[')[0] for variable in VARIABLE.findall(text or '')]
 
 
-def _quotes_at(command, position, escape):
-    """The quotes in which a place of a command stands: ', " or none. Between two ' nothing is escaped."""
-    quotes, index = '', 0
-    while index < position:
-        if command[index] == escape and quotes != "'" and not (escape == '^' and quotes):
-            index += 1
-        elif command[index] == quotes:
-            quotes = ''
-        elif not quotes and command[index] in '\'"':
-            quotes = command[index]
-        index += 1
-    return quotes
+Place = namedtuple('Place', 'ability_id name command trait')
 
 
-async def _stays_one_value(name, command, trait):
-    """True if core puts each character into the command in such a way that the rest of the command stands in the same quotes as before."""
-    if name not in escape_ref:
-        return False
-    escape = escape_ref[name]['escape_prefix']
-    before = [_quotes_at(command, match.start(), escape) for match in VARIABLE.finditer(command) if _traits(match.group()) == [trait]]
-    for character in string.punctuation:
-        built, _, _ = await BasePlanningService._build_single_test_variant(command, [Fact(trait, character + END)], name)
-        if [_quotes_at(built, match.start(), escape) for match in re.finditer(END, built)] != before:
-            return False
-    return True
+@pytest.fixture
+async def places(services):
+    """Each value in each command of the plugin, also for the clean-up, with the command on one line as the agent gets it. What
+    only a user gives is left out: test_what_only_a_user_gives_never_comes_from_an_agent."""
+    found = []
+    for ability in await services['data_svc'].locate('abilities'):
+        from_user = get_traits_from_user(ability)
+        for executor in ability.executors:
+            for command in (executor.test, *executor.cleanup, *(variation.command for variation in executor.variations)):
+                command = BaseWorld.decode_bytes(BaseWorld.encode_string(command))
+                found += [Place(ability.ability_id, executor.name.strip(), command, trait) for trait in dict.fromkeys(_traits(command)) if trait not in from_user]
+    return found
 
 
-async def test_each_place_that_takes_only_a_number_or_an_id_has_a_form(executors):
-    """Every command of the plugin, also for the clean-up. What core puts in without a change, such as the group, has no place there."""
-    places, need_form = set(), defaultdict(set)
-    for ability_id, executor in executors:
-        for command in (executor.command, *executor.cleanup, *(variation.command for variation in executor.variations)):
-            for trait in _traits(command):
-                places.add((ability_id, executor.platform, executor.name, trait))
-                if not await _stays_one_value(executor.name, command, trait):
-                    need_form[trait].add(ability_id)
-    used = {trait for *_, trait in places}
-    assert not used & {_traits(name)[0] for name in Agent.RESERVED.values() if isinstance(name, str)}
-    assert not {trait: ids for trait, ids in need_form.items() if trait not in FORMS}, 'These need a form in app/agent_values.py, or other quotes.'
+def _read(command, name):
+    """Go through a command as its program does. For each character, and for the end: the quotes and brackets that are open there,
+    and where the words start that it belongs to."""
+    escape, read, escaped = escape_ref.get(name, {}).get('escape_prefix'), [], False
+    parts = [('', 0)]  # what closes the part of the command, and where its words start
+    for index, character in enumerate(command):
+        closer, start = parts[-1]
+        read.append((tuple(closer for closer, _ in parts), start))
+        quote, in_text = QUOTES[name].get(character), closer in QUOTES[name].values()
+        if escaped:
+            escaped = False
+        elif character == escape and closer != "'" and not (name == 'cmd' and in_text):
+            escaped = True
+        elif closer and closer in (quote, character):
+            parts.pop()
+            if character == '}':
+                parts[-1] = (parts[-1][0], index + 1)
+        elif quote and not in_text:
+            parts.append((quote, start))
+        elif character in BRACKETS and (not in_text or closer == '"' and command[:index].endswith('$')):
+            parts.append((BRACKETS[character], index + 1))
+        elif character in ';|=\n' and not in_text:
+            parts[-1] = (closer, index + 1)
+    return read + [(tuple(closer for closer, _ in parts), parts[-1][1])]
+
+
+def _get_word(command, start):
+    return re.match(r'\s*([\w%?&.-]*)', command[start:]).group(1)
+
+
+async def _build(command, values, name):
+    built, _, _ = await BasePlanningService._build_single_test_variant(command, [Fact(trait, value) for trait, value in values.items()], name)
+    return built
+
+
+async def test_each_value_stays_at_its_place(places):
+    """For every program but sh. No character of a value ends the text that the value stands in, or starts a new one: a form does
+    not allow it, or core makes it a plain one."""
+    wrong, checked = set(), 0
+    for place in places:
+        if place.name == 'sh':
+            continue
+        before = _read(place.command, place.name)
+        starts = [match.start() for match in VARIABLE.finditer(place.command) if _traits(match.group()) == [place.trait]]
+        expected = [(before[at][0], _get_word(place.command, before[at][1])) for at in starts] + [before[-1][0]]
+        if FORMS.get(place.trait, TEXT) is TEXT and {before[at][0][-1] for at in starts} != {'"'}:
+            wrong.add((place.ability_id, place.name, place.trait, 'not in double quotes'))
+        for character in ODD:
+            if has_form(place.trait, '4%s2' % character):
+                built = await _build(place.command, {place.trait: 'x%s%s%sx' % (character, END, character)}, place.name)
+                after = _read(built, place.name)
+                found = [after[match.start()] for match in re.finditer(END, built)]
+                checked += 1
+                if [(opened, _get_word(built, start)) for opened, start in found] + [after[-1][0]] != expected:
+                    wrong.add((place.ability_id, place.name, place.trait, character))
+    assert not wrong, HOW
+    assert checked >= 500, checked
+
+
+async def test_a_powershell_command_only_uses_what_takes_a_text_as_it_is(places):
+    """Each command that a reported text stands in. It also calls no method, because the test does not know what that does."""
+    used = set()
+    for command in {place.command for place in places if place.name in ('psh', 'pwsh') and FORMS.get(place.trait, TEXT) is TEXT}:
+        words = {_get_word(command, start) for _, start in _read(command, 'psh')}
+        assert not {word for word in words if re.match(r'[A-Za-z%?&.]', word)} - TAKES_TEXT, NEW_PROGRAM % command
+        assert not re.search(r'(::|\.)\w+\(', command), command
+        used |= words
+    assert not TAKES_TEXT - used, 'No command uses these any more.'
+
+
+async def test_what_only_a_user_gives_never_comes_from_an_agent(services):
+    """An operation asks the requirement of the ability. The automatic response has no requirements, so it leaves out what an
+    agent has reported for such a trait. A value of the step is from the user."""
+    data_svc, response_svc, checked = services['data_svc'], ResponseService(services), 0
+    for ability in await data_svc.locate('abilities'):
+        for executor in ability.executors:
+            traits = set(_traits(executor.test))
+            agent = await data_svc.store(Agent(paw='bluepaw', group='blue', platform=executor.platform, executors=[executor.name.strip()], privilege='Elevated'))
+            for from_user in traits & get_traits_from_user(ability):
+                reported = [Fact(trait, '42') for trait in traits]
+                assert not await response_svc.task_agent_with_step(agent, ability.ability_id, reported), (ability.ability_id, from_user)
+                step = Adversary(atomic_ordering=[dict(ability_id=ability.ability_id, metadata=dict(step_id='1', executor_facts={
+                    executor.platform: [dict(trait=from_user, value='43')]}))]).steps[0]
+                link, = await response_svc.task_agent_with_step(agent, step, reported)
+                assert [fact.value for fact in link.used if fact.trait == from_user] == ['43']
+                checked += 1
+            await data_svc.remove('agents', dict(paw=agent.paw))
+    assert checked >= 12, checked
+
+
+STAND_IN = '''#!/bin/sh
+{ printf '%s' "${0##*/}"; for argument; do printf '<%s>' "$argument"; done; } > "$CALLS/$$"
+'''
+
+
+async def _run(shell, command, values, kind, folder):
+    """What a command does in a real shell when its values name a file, a directory or nothing: the programs that it starts with
+    their arguments, the files that it leaves, its output and its errors. The programs are stand-ins, and the folders of the
+    system are folders of the test."""
+    programs, calls, system, work = folders = [folder / name for name in ('programs', 'calls', 'system', 'work')]
+    for path in folders:
+        path.mkdir(parents=True)
+    (folder / 'stand-in').write_text(STAND_IN)
+    (folder / 'stand-in').chmod(0o755)
+    for word in set(re.findall(r'[a-z][\w-]*', command)) | set(SHELLS):
+        (programs / word).symlink_to(shutil.which(word) if word in SHELLS else folder / 'stand-in')
+
+    def move(match):
+        os.makedirs(os.path.dirname('%s%s' % (system, match.group())), exist_ok=True)
+        return '%s%s' % (system, match.group())
+
+    built = await _build(re.sub(r'''(?<=[\s"'])/[\w/.-]+''', move, command), values, 'sh')
+    for value in values.values():
+        path = work / value
+        if kind == 'directory':
+            path.mkdir(parents=True)
+        elif kind == 'file':
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('')
+    result = subprocess.run([shutil.which(shell), '-c', built], cwd=work, env=dict(PATH=str(programs), CALLS=str(calls)), capture_output=True, timeout=60)
+    files = [path for top in (system, work) for path in top.rglob('*') if path.is_file()]
+    effects = ['program ' + path.read_bytes().decode() for path in calls.iterdir()] + ['file %s: %s' % (path, path.read_bytes().decode()) for path in files] + \
+              ['output ' + result.stdout.decode(), 'errors ' + result.stderr.decode()]
+    return [effect.replace(str(folder), '') for effect in effects]
+
+
+@pytest.mark.parametrize('kind', ['file', 'directory', 'nothing'])
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_command_for_sh_does_the_same_with_every_value(places, tmp_path, shell, kind):
+    """Once with a plain word for each value, once with a value that has every odd character, each with an n after it: some shells
+    print \\n as a new line. Only the value itself is another one."""
+    commands = {}
+    for place in places:
+        rest = ''.join('%sn' % character for character in ODD if has_form(place.trait, 'x%sn' % character))
+        if place.name == 'sh' and (rest or place.trait not in FORMS):
+            commands.setdefault(place.command, {})[place.trait] = rest
+    for number, (command, rests) in enumerate(commands.items()):
+        numbers = dict.fromkeys(set(_traits(command)) - set(rests), '9' * 20)
+        plain = {trait: 'value%dx' % index for index, trait in enumerate(rests)}
+        odd = {trait: plain[trait] + rests[trait] for trait in rests}
+        expected = await _run(shell, command, {**plain, **numbers}, kind, tmp_path / ('%d-plain' % number))
+        for trait in rests:
+            expected = [effect.replace(plain[trait], odd[trait]) for effect in expected]
+        effects = await _run(shell, command, {**odd, **numbers}, kind, tmp_path / ('%d-odd' % number))
+        assert sorted(effects) == sorted(expected), HOW
+        started = {(re.match('program ([^<]*)', effect).group(1), 'value' in effect) for effect in effects if effect.startswith('program ')}
+        assert {name for name, _ in started} <= TAKES_ARGUMENT | OTHER_PROGRAMS, NEW_PROGRAM % command
+        assert {name for name, has_text in started if has_text} <= TAKES_ARGUMENT, NEW_PROGRAM % command
+    assert len(commands) >= 8 and SHELLS, len(commands)
+    assert not [name for name in TAKES_ARGUMENT | OTHER_PROGRAMS if not re.search(r'\b%s\b' % name, ' '.join(commands))], 'No command starts these any more.'
+
+
+async def test_the_forms_are_those_of_values_in_commands(places):
+    used = {place.trait for place in places}
+    assert not used & {_traits(name)[0] for name in Agent.RESERVED.values() if isinstance(name, str)}, 'Core puts these in without a change.'
     assert not set(FORMS) - used, 'No command needs these forms any more.'
-    assert len(places) >= 90 and len(need_form) >= 10, (len(places), len(need_form))
+    assert len(places) >= 70, len(places)
 
 
-def test_no_form_has_a_character_with_a_meaning():
-    """Neither for a program that core knows nor for another one, at any place in the value."""
-    others = {'-', '='}
-    assert not [name for name, ref in escape_ref.items() if others & {*ref['special'], ref['escape_prefix']}]
-    for trait in FORMS:
+def test_a_number_or_an_id_has_no_other_character():
+    for trait, others in [(trait, {WHOLE_NUMBER: '', PROCESS_GUID: '+/-_='}[form]) for trait, form in FORMS.items() if form is not TEXT]:
         assert has_form(trait, '42') and has_form(trait, 42)
         for value in ('', None, 4.2, [42], '\u0664\u0662', '4' * 1000):
             assert not has_form(trait, value), (trait, value)
-        for character in set(string.punctuation) - others:
+        for character in set(string.punctuation) - set(others):
             assert not [value for value in ('4%s2', '%s42', '42%s') if has_form(trait, value % character)], (trait, character)
         for space in string.whitespace:
             assert not has_form(trait, '4%s2' % space), (trait, space)
 
 
+# The GUID of Sysmon, and what others write as the ID of a process: Base64 of a text or of any bytes, in both alphabets.
+PROCESS_IDS = [str(uuid.UUID(int=0xfedc << 112)), str(uuid.UUID(int=0xfedc << 112)).upper(),
+               *(BaseWorld.encode_string('%s-%s' % (uuid.UUID(int=1), 'x' * length)) for length in range(3)),
+               *(encode(bytes(range(first, first + 12))).decode() for first in range(245) for encode in (base64.b64encode, base64.urlsafe_b64encode))]
+
+
 def test_the_ids_of_processes_have_their_form():
     guids = [trait for trait, form in FORMS.items() if form is PROCESS_GUID]
-    assert guids
-    for value in (str(uuid.uuid4()), str(uuid.uuid4()).upper(), *(BaseWorld.encode_string('%s-%s' % (uuid.uuid4(), 'x' * i)) for i in range(3))):
-        assert all(has_form(trait, value) for trait in guids), value
+    assert guids and set('+/-_=') <= set(''.join(PROCESS_IDS))
+    assert not [value for value in PROCESS_IDS if not all(has_form(trait, value) for trait in guids)]
+
+
+async def test_a_search_gives_all_its_facts_whatever_the_id_of_the_process(executors):
+    searches = {ability_id: executor for ability_id, executor in executors for parser in executor.parsers if parser.module.endswith('.ecs_sysmon')}
+    assert len(searches) >= 3
+    for executor in searches.values():
+        looks_for = {trait for parser in executor.parsers for config in parser.parserconfigs for trait in (config.source, config.target)}
+        for value in {next(value for value in PROCESS_IDS if character in value) for character in '+/-_=f'}:
+            process = dict(entity_id=value, pid=42, name='a.exe', parent=dict(entity_id=value))
+            found, _ = await _parse(executor, value, json.dumps(dict(_id='1', _source=dict(process=process, user=dict(domain='a', name='b')))))
+            assert looks_for <= {fact.trait for fact in found}, value
 
 
 def test_each_parser_has_an_example():
     assert set(OUTPUTS) == PARSERS
 
 
-async def _parse(executor, value):
-    """What core learns from a command that prints this value: the facts of its link, and the facts that the link was built with."""
+async def _parse(executor, value, output=None):
+    """What core learns from a command that prints this value, or exactly this output: the facts of its link, and the facts that
+    the link was built with."""
     link = Link(command='', paw='bluepaw', ability=MagicMock(ability_id='any'), executor=executor, status=0)
     link.used = [Fact(trait, 'given') for trait in dict.fromkeys(_traits(executor.command))]
     for parser in executor.parsers:
-        await link.parse(None, BaseWorld.encode_string(OUTPUTS[parser.module](value)))
+        await link.parse(None, BaseWorld.encode_string(output or OUTPUTS[parser.module](value)))
     return link.facts, link.used
 
 
@@ -160,11 +330,11 @@ async def test_the_parsers_find_only_values_with_their_form(executors, monkeypat
         looks_for = {trait for parser in executor.parsers for config in parser.parserconfigs for trait in (config.source, config.target) if trait}
         own = {parser.module for parser in executor.parsers} & PARSERS
         if len(own) < len(executor.parsers):
-            assert not looks_for & set(FORMS), 'Another plugin reads the output of %s and does not know these forms.' % ability_id
+            assert not (looks_for - set(_traits(executor.command))) & set(FORMS), 'Another plugin reads the output of %s and does not know these forms.' % ability_id
             continue
         parsed |= own
         with monkeypatch.context() as patch:
-            for trait in looks_for - set(FORMS):
+            for trait in looks_for:
                 patch.setitem(FORMS, trait, WHOLE_NUMBER)
             facts, _ = await _parse(executor, '42')
             assert looks_for <= {fact.trait for fact in facts}, ability_id
@@ -190,10 +360,13 @@ case "$3" in -l) cat "$CRON_JOBS" ;; *) cp "$3" "$CRON_JOBS" ;; esac
 
 
 @pytest.mark.parametrize('platform', ['linux', 'darwin'])
-async def test_a_cron_job_is_removed_whatever_its_text(services, tmp_path, platform):
-    """The real command of the ability in a real shell, with a crontab that is only a file. Every other job stays."""
+async def test_a_cron_job_is_removed_whatever_its_text(services, executors, tmp_path, platform):
+    """The real command of the ability in a real shell, with a crontab that is only a file, for each job as the search for new
+    jobs reports it. Every other job stays, also one whose text is a part of the job or the other way round."""
     jobs = ['* * * * * a%sb' % character for character in string.punctuation] + ['* * * * * a\\%sb' % character for character in string.punctuation] + \
-           ['* * * * * "a" \'b\' $c', '0 5 * * 1 x$', '@daily [ -x a ] && (b; c) | d > /dev/null 2>&1']
+           ['* * * * * "a" \'b\' $c', '0 5 * * 1 x$', '@daily [ -x a ] && (b; c) | d > /dev/null 2>&1', '* * * * * a', '* * * * *  a', '* * * * * a > b',
+            '* * * * * a > b > c', '  0 0 * * * a\t', '0 0 * * * \ta', '0 1 * * * twice', '0 1 * * * twice']
+    find, = (executor for ability_id, executor in executors if ability_id == FIND_CRON_JOBS and executor.platform == platform)
     crontab, saved = tmp_path / 'crontab', tmp_path / 'jobs'
     crontab.write_text(CRONTAB)
     crontab.chmod(0o755)
@@ -201,7 +374,7 @@ async def test_a_cron_job_is_removed_whatever_its_text(services, tmp_path, platf
     env = dict(os.environ, HOME=str(tmp_path), PATH=os.pathsep.join([str(tmp_path), os.environ['PATH']]), CRON_JOBS=str(saved))
     for job in jobs:
         saved.write_text('\n'.join(jobs) + '\n')
-        link, = await services['rest_svc'].task_agent_with_ability(agent.paw, CRON_ABILITY, 'plain-text',
-                                                                   [Fact('host.user.name', 'someone'), Fact('host.new.cronjob', job)])
+        facts, _ = await _parse(find, job, 'someone>%s' % job.strip())
+        link, = await services['rest_svc'].task_agent_with_ability(agent.paw, REMOVE_CRON_JOB, 'plain-text', facts)
         result = subprocess.run(['sh', '-c', BaseWorld.decode_bytes(link.command)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
         assert saved.read_text().splitlines() == [other for other in jobs if other != job], (job, result.stderr)

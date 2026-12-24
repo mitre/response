@@ -8,13 +8,14 @@
   repeatable: False
   platforms:
     linux:
-      sh:
+      sh: &cmd
         command: |
-          cp -f /tmp/sensitive_file_backups/#{file.backup.name} #{file.sensitive.path}
+          backup=${0+#{file.backup.name}};
+          filepath=${0+#{file.sensitive.path}};
+          cp -f -- "/tmp/sensitive_file_backups/$backup" "$filepath"
     darwin:
       sh:
-        command: |
-          cp -f /tmp/sensitive_file_backups/#{file.backup.name} #{file.sensitive.path}
+        *cmd
     windows:
       psh:
         command: |

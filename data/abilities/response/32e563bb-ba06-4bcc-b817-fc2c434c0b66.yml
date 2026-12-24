@@ -8,29 +8,18 @@
     name: "Scheduled Task/Job: Cron"
   platforms:
     linux:
-      sh:
+      sh: &cmd
         command: |
-          crontab -u #{host.user.name} -l > temp_crontab;
-          job=$(printf '%s\n' "#{host.new.cronjob}" | sed "s/\\\\\\([]['{}<>|&*?~^% #]\\)/\\1/g");
-          line_number=$(grep -nF -- "$job" temp_crontab | cut -d':' -f1);
-          if [ $line_number ]; then
-            sed "${line_number}d" temp_crontab > new_crontab;
-            crontab -u #{host.user.name} new_crontab;
-            rm -f new_crontab;
+          user=${0+#{host.user.name}};
+          job=${0+#{host.new.cronjob}};
+          crontab -u "$user" -l > temp_crontab;
+          if job=$job awk '{ line = $0; gsub(/^[ \t]+|[ \t]+$/, "", line) } line == ENVIRON["job"] { found = 1; next } { print } END { exit !found }' temp_crontab > new_crontab; then
+            crontab -u "$user" new_crontab;
           fi;
           rm -f temp_crontab new_crontab;
     darwin:
       sh:
-        command: |
-          crontab -u #{host.user.name} -l > temp_crontab;
-          job=$(printf '%s\n' "#{host.new.cronjob}" | sed "s/\\\\\\([]['{}<>|&*?~^% #]\\)/\\1/g");
-          line_number=$(grep -nF -- "$job" temp_crontab | cut -d':' -f1);
-          if [ $line_number ]; then
-            sed "${line_number}d" temp_crontab > new_crontab;
-            crontab -u #{host.user.name} new_crontab;
-            rm -f new_crontab;
-          fi;
-          rm -f temp_crontab new_crontab;
+        *cmd
   requirements:
     - plugins.stockpile.app.requirements.basic:
         - source: host.user.name
