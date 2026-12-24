@@ -37,7 +37,7 @@ LOG_LINE = re.compile(r'No command for ability (\S+) on agent (\S+): (.+)')
 NOT_BUILT = 'its command could not be built with the given values'
 # Ways past core's call that need no line of their own: (function, condition) and the reason.
 EXEMPT = {
-    ('handle_link_completed', 'agent'): 'only what a red agent ran gets a response',
+    ('respond_to_link', 'agent'): 'only what a red agent ran gets a response',
     ('respond_to_pid', 'not available_agents'): 'no step is involved; get_available_agents writes that the host has no blue agent',
     ('find_child_processes', 'parent_guids and count <= depth'): 'a depth below 1 is logged before the loop, and there is one GUID to begin with',
 }

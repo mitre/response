@@ -97,3 +97,32 @@ async def test_route_sends_a_caller_without_credentials_to_login(responder_clien
     assert resp.status == 302
     assert resp.headers['Location'] == '/login'
     ResponseService._save_configurations.assert_not_called()
+
+
+async def test_each_shipped_adversary_can_be_chosen(responder_client):
+    adversaries = await BaseService.get_service('data_svc').locate('adversaries')
+    assert len(adversaries) >= 4
+    for adversary in adversaries:
+        resp = await responder_client.post('/plugin/responder/update', json=dict(adversary_id=adversary.adversary_id), headers=dict(KEY=API_KEYS['blue']))
+        assert resp.status == 200
+        resp = await _call(responder_client, 'GET', '/plugin/responder/adversaries', headers=dict(KEY=API_KEYS['blue']))
+        assert (await resp.json())['auto_response'] == adversary.adversary_id
+    assert ResponseService._save_configurations.call_count == len(adversaries)
+
+
+@pytest.mark.parametrize('value', ['unknown', '', None, 7, [], {}])
+async def test_a_refused_change_changes_nothing(responder_client, value):
+    """Every route of the plugin that changes something, whatever it is: after a refusal all settings are as before."""
+    routes = [(route.method, route.resource.canonical) for route in responder_client.app.router.routes()
+              if isinstance(getattr(route.handler, '__self__', None), ResponseService) and route.method not in ('GET', 'HEAD')]
+    assert routes
+    before, statuses = copy.deepcopy(BaseWorld._app_configuration), {}
+    for method, path in routes:
+        resp = await responder_client.request(method, path, json=dict(adversary_id=value), headers=dict(KEY=API_KEYS['blue']))
+        assert resp.status >= 400
+        assert BaseWorld._app_configuration == before
+        statuses[path] = resp.status
+    assert statuses['/plugin/responder/update'] == 404
+    ResponseService._save_configurations.assert_not_called()
+    resp = await _call(responder_client, 'GET', '/plugin/responder/adversaries', headers=dict(KEY=API_KEYS['blue']))
+    assert resp.status == 200

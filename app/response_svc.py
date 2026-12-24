@@ -28,7 +28,18 @@ async def process_elasticsearch_result(data, services):
 
 
 async def handle_link_completed(socket, path, services):
-    data = json.loads(await socket.recv())
+    """Core shows an error of a listener only at DEBUG level. An error ends the response, so it is written in the log here."""
+    link_id = None
+    try:
+        data = json.loads(await socket.recv())
+        link_id = data['link_id']
+        return await respond_to_link(data, services)
+    except Exception:
+        services.get('response_svc').log.exception('The automatic response to command %s ended early', link_id)
+        raise
+
+
+async def respond_to_link(data, services):
     paw = data['agent']['paw']
     data_svc = services.get('data_svc')
 
@@ -65,6 +76,8 @@ class ResponseService(BaseService):
     @check_authorization
     async def update_responder(self, request):
         data = dict(await request.json())
+        if not await self.data_svc.locate('adversaries', match=dict(adversary_id=data['adversary_id'])):
+            raise web.HTTPNotFound(text='Adversary does not exist')
         self.set_config(name='response', prop='adversary', value=data['adversary_id'])
         await self.apply_adversary_config()
         await self._save_configurations()
@@ -95,6 +108,8 @@ class ResponseService(BaseService):
         available_agents = await self.get_available_agents(red_agent)
         if not available_agents:
             return
+        if not self.abilities:
+            self.log.info('No automatic response: the adversary %s has no abilities', self.adversary.adversary_id)
 
         if op_type not in self.ops or await self.ops[op_type].is_finished():
             source = await self.create_fact_source()
@@ -172,7 +187,7 @@ class ResponseService(BaseService):
                                                     relationships, op_type)
                 if ability_id == self.collect_guid_ability_id:
                     for link in ability_links:
-                        await self.add_link_to_process_tree(link, top_level=True)
+                        await self.add_link_to_process_tree(link, *await self.get_info_from_top_level_process_link(link))
             links.extend(ability_links)
             facts.extend(ability_facts)
             relationships.extend(ability_relationships)
@@ -237,6 +252,7 @@ class ResponseService(BaseService):
         ability_facts = []
         ability_relationships = []
         parent_guids = [await self._get_original_guid(original_pid, relationships)]
+        found = set(parent_guids)
         child_guids = []
         count = 1
         if depth < 1:
@@ -253,28 +269,26 @@ class ResponseService(BaseService):
                     ability_facts.extend(link.facts)
                     ability_relationships.extend(link.relationships)
                     link.pin = int(original_pid)
-                child_guids.extend(await self.process_child_process_links(links))
+                child_guids.extend(await self.process_child_process_links(links, found))
                 process_tree_links.extend(links)
             parent_guids = child_guids
             child_guids = []
             count += 1
         return ability_facts, process_tree_links, ability_relationships
 
-    async def process_child_process_links(self, links):
+    async def process_child_process_links(self, links, found):
+        """Put each child process in the process tree and return their GUIDs. A process that the search has found before is left
+        out, so that the agent is asked once for the children of each process."""
         child_guids = []
         for link in links:
-            for rel in link.relationships:
-                if rel.edge == 'has_childprocess_guid' and rel.target and rel.target.trait == 'host.process.guid':
-                    child_guids.append(rel.target.value)
-                    await self.add_link_to_process_tree(link)
-                    return child_guids
+            for pid, guid, parent_guid in await self.get_info_from_child_process_link(link):
+                if guid not in found:
+                    found.add(guid)
+                    child_guids.append(guid)
+                    await self.add_link_to_process_tree(link, pid, guid, parent_guid)
         return child_guids
 
-    async def add_link_to_process_tree(self, link, top_level=False):
-        if top_level:
-            pid, guid, parent_guid = await self.get_info_from_top_level_process_link(link)
-        else:
-            pid, guid, parent_guid = await self.get_info_from_child_process_link(link)
+    async def add_link_to_process_tree(self, link, pid, guid, parent_guid):
         processtree = await self.data_svc.locate('processtrees', match=dict(host=link.host))
         if not processtree:
             processtree = ProcessTree(link.host)
@@ -298,21 +312,16 @@ class ResponseService(BaseService):
 
     @staticmethod
     async def get_info_from_child_process_link(link):
-        parent_guid = None
-        pid = None
-        guid = None
-        for rel in link.relationships:
-            if rel.source.trait == 'host.process.guid' and rel.edge == 'has_childprocess_id' and \
-                    rel.target and rel.target.trait == 'host.process.id':
-                if not parent_guid:
-                    parent_guid = rel.source.value
-                pid = int(rel.target.value.strip())
-            elif rel.source.trait == 'host.process.guid' and rel.edge == 'has_childprocess_guid' and \
-                    rel.target and rel.target.trait == 'host.process.guid':
-                if not parent_guid:
-                    parent_guid = rel.source.value
-                guid = rel.target.value
-        return pid, guid, parent_guid
+        """Get the PID, the GUID and the parent GUID of each child process that a command has found. All have the parent that the
+        command asked for. The PIDs and the GUIDs are in relationships of their own, in the same order. When one is missing,
+        nobody knows which PID belongs to which GUID."""
+        children = [rel for rel in link.relationships if rel.source.trait == 'host.process.guid' and rel.target and
+                    (rel.edge, rel.target.trait) in (('has_childprocess_id', 'host.process.id'), ('has_childprocess_guid', 'host.process.guid'))]
+        pids = [int(rel.target.value.strip()) for rel in children if rel.edge == 'has_childprocess_id']
+        guids = [rel.target.value for rel in children if rel.edge == 'has_childprocess_guid']
+        if len(pids) != len(guids):
+            pids = [None] * len(guids)
+        return [(pid, guid, children[0].source.value) for pid, guid in zip(pids, guids)]
 
     async def run_ability_on_agent(self, blue_agent, red_agent_pid, step, agent_facts, original_pid, relationships, op_type):
         links = await self.task_agent_with_step(blue_agent, step, agent_facts)
@@ -369,7 +378,10 @@ class ResponseService(BaseService):
 
     async def apply_adversary_config(self):
         blue_adversary = self.get_config(prop='adversary', name='response')
-        self.adversary = (await self.data_svc.locate('adversaries', match=dict(adversary_id=blue_adversary)))[0]
+        adversaries = await self.data_svc.locate('adversaries', match=dict(adversary_id=blue_adversary))
+        if not adversaries:
+            self.log.warning('No automatic response: the adversary %s that is set for it does not exist', blue_adversary)
+        self.adversary = adversaries[0]
         self.search_time_range = self.get_config(prop='search_time_range_msecs', name='response')
         self.child_process_ability_id = self.get_config(prop='child_process_ability', name='response')
         self.collect_guid_ability_id = self.get_config(prop='collect_guid_ability', name='response')
@@ -402,8 +414,9 @@ class ResponseService(BaseService):
 
     @staticmethod
     def _is_red_agent_guid(relationships, red_pid, fact):
-        red_guid = [r.target.value for r in relationships if r.source.value.strip() == red_pid].pop()
-        return fact.value == red_guid
+        # Empty when another process is the parent: then no command has reported a GUID for the PID of the red agent
+        red_guids = [r.target.value for r in relationships if r.source.value.strip() == red_pid]
+        return bool(red_guids) and fact.value == red_guids[-1]
 
     @staticmethod
     async def _get_original_guid(original_pid, relationships):
