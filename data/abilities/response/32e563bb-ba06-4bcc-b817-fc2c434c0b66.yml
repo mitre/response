@@ -11,7 +11,8 @@
       sh:
         command: |
           crontab -u #{host.user.name} -l > temp_crontab;
-          line_number=$(grep -n '#{host.new.cronjob}' temp_crontab | cut -d':' -f1);
+          job=$(printf '%s\n' "#{host.new.cronjob}" | sed "s/\\\\\\([]['{}<>|&*?~^% #]\\)/\\1/g");
+          line_number=$(grep -nF -- "$job" temp_crontab | cut -d':' -f1);
           if [ $line_number ]; then
             sed "${line_number}d" temp_crontab > new_crontab;
             crontab -u #{host.user.name} new_crontab;
@@ -22,7 +23,8 @@
       sh:
         command: |
           crontab -u #{host.user.name} -l > temp_crontab;
-          line_number=$(grep -n '#{host.new.cronjob}' temp_crontab | cut -d':' -f1);
+          job=$(printf '%s\n' "#{host.new.cronjob}" | sed "s/\\\\\\([]['{}<>|&*?~^% #]\\)/\\1/g");
+          line_number=$(grep -nF -- "$job" temp_crontab | cut -d':' -f1);
           if [ $line_number ]; then
             sed "${line_number}d" temp_crontab > new_crontab;
             crontab -u #{host.user.name} new_crontab;
