@@ -9,11 +9,17 @@
   platforms:
     linux:
       sh: &cmd
+        # space is what the parser and core cut from the ends of a job: every character that is white space for str.strip() of Python
         command: |
           user=${0+#{host.user.name}};
           job=${0+#{host.new.cronjob}};
           crontab -u "$user" -l > temp_crontab;
-          if job=$job awk '{ line = $0; gsub(/^[ \t]+|[ \t]+$/, "", line) } line == ENVIRON["job"] { found = 1; next } { print } END { exit !found }' temp_crontab > new_crontab; then
+          if job=$job LC_ALL=C awk '
+            BEGIN { space = "([\t-\r\034-\040]|\302[\205\240]|\341\232\200|\342\200[\200-\212\250\251\257]|\342\201\237|\343\200\200)+" }
+            { line = $0; sub("^" space, "", line); sub(space "$", "", line) }
+            line == ENVIRON["job"] { found = 1; next }
+            { print }
+            END { exit !found }' temp_crontab > new_crontab; then
             crontab -u "$user" new_crontab;
           fi;
           rm -f temp_crontab new_crontab;

@@ -11,18 +11,16 @@
       sh:
         command: |
           mkdir -p /tmp/sensitive_file_backups;
-          dir_path=$(echo "#{directory.sensitive.path}" | sed 's/\\\*/\*/g');
-          directories=$(find $dir_path -maxdepth 0 -type d 2>/dev/null);
-          output="";
-          for directory in $directories;
-            do if [ -z "$(ls -A $directory)" ]; then
-              touch "${directory}/.bak";
+          path=${0+#{directory.sensitive.path}};
+          IFS='';
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d 2>/dev/null | while read -r directory; do
+            if [ -z "$(ls -A -- "$directory")" ]; then
+              touch -- "$directory/.bak";
             fi;
             randname=$(head /dev/urandom | tr -dc A-Za-z0-9 | head -c 13);
-            tar -czf /tmp/sensitive_file_backups/${randname}.tar.gz -C $directory .;
-            output="${output}${directory}>${randname}.tar.gz\n";
-          done;
-          echo $output | sed '/^[[:space:]]*$/d'
+            (cd -- "$directory" && tar -czf /tmp/sensitive_file_backups/$randname.tar.gz .);
+            printf '%s>%s\n' "$directory" "$randname.tar.gz";
+          done
         parsers:
           plugins.response.app.parsers.key_value:
             - source: directory.sensitive.path
@@ -30,27 +28,25 @@
               target: directory.sensitive.backup
         cleanup: |
           rm -rf /tmp/sensitive_file_backups;
-          dir_path=$(echo "#{directory.sensitive.path}" | sed 's/\\\*/\*/g');
-          directories=$(find $dir_path -maxdepth 0 -type d 2>/dev/null);
-          for directory in $directories;
-            do rm -f "${directory}/.bak";
-          done;
+          path=${0+#{directory.sensitive.path}};
+          IFS='';
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d 2>/dev/null | while read -r directory; do
+            rm -f -- "$directory/.bak";
+          done
     darwin:
       sh:
         command: |
           mkdir -p /tmp/sensitive_file_backups;
-          dir_path=$(echo "#{directory.sensitive.path}" | sed 's/\\\*/\*/g');
-          directories=$(find $dir_path -maxdepth 0 -type d 2>/dev/null);
-          output="";
-          for directory in $directories;
-            do if [ -z "$(ls -A $directory)" ]; then
-              touch "${directory}/.bak";
+          path=${0+#{directory.sensitive.path}};
+          IFS='';
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d 2>/dev/null | while read -r directory; do
+            if [ -z "$(ls -A -- "$directory")" ]; then
+              touch -- "$directory/.bak";
             fi;
-            randname=$(head /dev/urandom | LC_CTYPE=C tr -dc A-Za-z0-9 | head -c 13);
-            tar -czf /tmp/sensitive_file_backups/${randname}.tar.gz -C $directory .;
-            output="${output}${directory}>${randname}.tar.gz\n";
-          done;
-          echo $output | sed '/^[[:space:]]*$/d'
+            randname=$(head /dev/urandom | LC_ALL=C tr -dc A-Za-z0-9 | head -c 13);
+            (cd -- "$directory" && tar -czf /tmp/sensitive_file_backups/$randname.tar.gz .);
+            printf '%s>%s\n' "$directory" "$randname.tar.gz";
+          done
         parsers:
           plugins.response.app.parsers.key_value:
             - source: directory.sensitive.path
@@ -58,11 +54,11 @@
               target: directory.sensitive.backup
         cleanup: |
           rm -rf /tmp/sensitive_file_backups;
-          dir_path=$(echo "#{directory.sensitive.path}" | sed 's/\\\*/\*/g');
-          directories=$(find $dir_path -maxdepth 0 -type d 2>/dev/null);
-          for directory in $directories;
-            do rm -f "${directory}/.bak";
-          done;
+          path=${0+#{directory.sensitive.path}};
+          IFS='';
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d 2>/dev/null | while read -r directory; do
+            rm -f -- "$directory/.bak";
+          done
     windows:
       psh:
         command: |

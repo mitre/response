@@ -4,8 +4,13 @@ Core makes a value fit for the program that runs the command. Some places in a c
 process, whatever the program is. The traits that stand there have a form here, and a value without this form is left out.
 
 Any other text goes into a command like this, and tests/test_response_agent_values.py checks it for every ability:
-- sh: name=${0+#{trait}}; and then "$name". The variable holds the text as the agent has reported it.
+- sh: name=${0+#{trait}}; and then "$name". The variable holds the text as the agent has reported it. A text can begin with -, so
+  that it stands after -- or directly after an option that takes a value. The command changes to a directory before it starts tar,
+  because tar can read a backslash in the name after -C.
 - PowerShell: "#{trait}" as an argument.
+
+A command for sh prints a text with printf, because some shells read a backslash in what echo prints. In a path that a user gives,
+only * has a meaning: it is any text. The ability "Hash Sensitive Files" shows how a command finds what is there.
 """
 import logging
 import re
@@ -15,7 +20,8 @@ from plugins.response.app.requirements import source_fact
 
 WHOLE_NUMBER = re.compile(r'[0-9]{1,20}')  # one of 64 bits has at most 20 digits
 PROCESS_GUID = re.compile(r'[0-9A-Za-z+/_-]{1,128}={0,2}')  # the GUID of Sysmon, or the Base64 text that others write into Elasticsearch
-TEXT = re.compile('[^\u201c-\u201e]+')  # without typographic quotes, because not every program reads them as a part of the text
+# Without typographic quotes, because PowerShell reads them like other quotes. A parser does not know the platform of the agent.
+TEXT = re.compile('[^\u201c-\u201e]+')
 PROCESS_ID_TRAIT = 'host.process.id'
 TIME_RANGE_TRAIT = 'sysmon.time.range'
 FORMS = {

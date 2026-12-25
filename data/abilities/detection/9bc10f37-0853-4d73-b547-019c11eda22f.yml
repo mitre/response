@@ -13,7 +13,7 @@
           directory=${0+#{directory.sensitive.path}};
           known_hash=${0+#{directory.sensitive.hash}};
           if [ -d "$directory" ];
-            then tar -czf /tmp/dir_sens_comp -C "$directory" .;
+            then (cd -- "$directory" && tar -czf /tmp/dir_sens_comp .);
             hash=$(sha256sum /tmp/dir_sens_comp | cut -d' ' -f1);
             rm -f /tmp/dir_sens_comp;
             if [ "$hash" != "$known_hash" ];
@@ -32,7 +32,7 @@
           directory=${0+#{directory.sensitive.path}};
           known_hash=${0+#{directory.sensitive.hash}};
           if [ -d "$directory" ];
-            then tar -cf - -C "$directory" . | gzip --no-name > /tmp/dir_sens_comp;
+            then (cd -- "$directory" && tar -cf - .) | gzip --no-name > /tmp/dir_sens_comp;
             hash=$(shasum -a 256 /tmp/dir_sens_comp | cut -d' ' -f1);
             rm -f /tmp/dir_sens_comp;
             if [ "$hash" != "$known_hash" ];

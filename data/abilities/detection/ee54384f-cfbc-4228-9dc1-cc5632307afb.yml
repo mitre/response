@@ -11,18 +11,17 @@
     linux:
       sh:
         command: |
+          export LC_ALL=C;
           set -f;
           for user in $(getent passwd | cut -f1 -d:); do
             $(crontab -u $user -l 2>/dev/null | grep -v '\#' | while read -r job; do
-              echo "${user}>${job}" >> /tmp/cron_jobs;
+              printf '%s>%s\n' "$user" "$job" >> /tmp/cron_jobs;
             done);
           done;
           cat /tmp/cron_jobs | sort > /tmp/new_cronjobs_list.txt;
-          new_jobs=$(comm -13 /tmp/baseline_cronjobs_list.txt /tmp/new_cronjobs_list.txt);
+          comm -13 /tmp/baseline_cronjobs_list.txt /tmp/new_cronjobs_list.txt;
           rm -f /tmp/cron_jobs;
           rm -f /tmp/new_cronjobs_list.txt;
-          IFS=$(echo '\n');
-          echo $new_jobs;
         parsers:
           plugins.response.app.parsers.key_value:
             - source: host.user.name
@@ -31,18 +30,17 @@
     darwin:
       sh:
         command: |
+          export LC_ALL=C;
           set -f;
           for user in $(dscl . list /Users | grep -v "^_"); do
             $(crontab -u $user -l 2>/dev/null | grep -v '\#' | while read -r job; do
-              echo "${user}>${job}" >> /tmp/cron_jobs;
+              printf '%s>%s\n' "$user" "$job" >> /tmp/cron_jobs;
             done);
           done;
           cat /tmp/cron_jobs | sort > /tmp/new_cronjobs_list.txt;
-          new_jobs=$(comm -13 /tmp/baseline_cronjobs_list.txt /tmp/new_cronjobs_list.txt);
+          comm -13 /tmp/baseline_cronjobs_list.txt /tmp/new_cronjobs_list.txt;
           rm -f /tmp/cron_jobs;
           rm -f /tmp/new_cronjobs_list.txt;
-          IFS=$(echo '\n');
-          echo $new_jobs;
         parsers:
           plugins.response.app.parsers.key_value:
             - source: host.user.name

@@ -2,16 +2,19 @@
 
 Run from the caldera root, e.g. ``python -m pytest plugins/response/tests``.
 """
+import ast
 import base64
 import copy
 import glob
 import itertools
 import json
 import os
+import pathlib
 import re
 import shutil
 import string
 import subprocess
+import sys
 import uuid
 from collections import namedtuple
 from unittest.mock import AsyncMock, MagicMock
@@ -42,7 +45,8 @@ PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 ABILITY_FILES = glob.glob(os.path.join(PLUGIN_DIR, 'data', 'abilities', '**', '*.yml'), recursive=True)
 PARSERS, REQUIREMENTS = ({'plugins.response.app.%s.%s' % (kind, os.path.splitext(os.path.basename(path))[0])
                           for path in glob.glob(os.path.join(PLUGIN_DIR, 'app', kind, '*.py'))} for kind in ('parsers', 'requirements'))
-FIND_CRON_JOBS, REMOVE_CRON_JOB = 'ee54384f-cfbc-4228-9dc1-cc5632307afb', '32e563bb-ba06-4bcc-b817-fc2c434c0b66'
+KNOW_CRON_JOBS, FIND_CRON_JOBS = 'ba907d7a-b334-47e7-b652-4e481b5aa534', 'ee54384f-cfbc-4228-9dc1-cc5632307afb'
+REMOVE_CRON_JOB = '32e563bb-ba06-4bcc-b817-fc2c434c0b66'
 VARIABLE = BasePlanningService.re_variable
 HOW = 'The top of app/agent_values.py says how a value goes into a command.'
 NEW_PROGRAM = 'This command uses something new. If it takes a text as it is, add it to the list at the top of this file: %s'
@@ -63,7 +67,10 @@ TAKES_TEXT = {'if', 'else', 'foreach', 'echo', 'Add-Content', 'Compress-Archive'
 # The programs that a command for sh with a reported text may start. The first take the text as an argument, the others only do
 # something else, because they read more than a text in it. The code does not tell this.
 TAKES_ARGUMENT, OTHER_PROGRAMS = {'cp', 'crontab', 'mkdir', 'rm', 'sha256sum', 'shasum', 'tar'}, {'awk', 'cut', 'gzip'}
+# The options with which a program takes the next argument as it is, also one that begins with -. The code does not tell this.
+TAKES_VALUE = {('crontab', '-u')}
 SHELLS = [name for name in ('sh', 'bash', 'dash') if shutil.which(name)]
+PLATFORM = 'darwin' if sys.platform == 'darwin' else 'linux'
 # What a command prints so that the parser finds this value at each place where it looks for one. The code does not tell this.
 OUTPUTS = {
     'plugins.response.app.parsers.basic_strip': str,
@@ -213,8 +220,17 @@ async def test_what_only_a_user_gives_never_comes_from_an_agent(services):
 
 
 STAND_IN = '''#!/bin/sh
-{ printf '%s' "${0##*/}"; for argument; do printf '<%s>' "$argument"; done; } > "$CALLS/$$"
+{ printf '%s' "${0##*/}"; for argument; do printf '<%s>' "$argument"; done; printf ' in %s' "$PWD"; } > "$CALLS/$$"
 '''
+
+
+def _move(command, folder):
+    """The command as the agent gets it, on one line, with folders of the test for the folders of the system."""
+    def move(match):
+        os.makedirs(os.path.dirname('%s%s' % (folder, match.group())), exist_ok=True)
+        return '%s%s' % (folder, match.group())
+
+    return re.sub(r'''(?<=[\s"'])/(?!dev/)[\w/.-]+''', move, BaseWorld.decode_bytes(BaseWorld.encode_string(command)))
 
 
 async def _run(shell, command, values, kind, folder):
@@ -229,11 +245,7 @@ async def _run(shell, command, values, kind, folder):
     for word in set(re.findall(r'[a-z][\w-]*', command)) | set(SHELLS):
         (programs / word).symlink_to(shutil.which(word) if word in SHELLS else folder / 'stand-in')
 
-    def move(match):
-        os.makedirs(os.path.dirname('%s%s' % (system, match.group())), exist_ok=True)
-        return '%s%s' % (system, match.group())
-
-    built = await _build(re.sub(r'''(?<=[\s"'])/[\w/.-]+''', move, command), values, 'sh')
+    built = await _build(_move(command, system), values, 'sh')
     for value in values.values():
         path = work / value
         if kind == 'directory':
@@ -243,8 +255,11 @@ async def _run(shell, command, values, kind, folder):
             path.write_text('')
     result = subprocess.run([shutil.which(shell), '-c', built], cwd=work, env=dict(PATH=str(programs), CALLS=str(calls)), capture_output=True, timeout=60)
     files = [path for top in (system, work) for path in top.rglob('*') if path.is_file()]
+    # An error has the number of a line, and bash can write a name in quotes of its own.
+    errors = re.sub(r'(?m)(?<=: )(line )?\d+: ', '', result.stderr.decode())
+    errors = re.sub(r"\$('(?:[^'\\]|\\.)*')", lambda quoted: ast.literal_eval('b' + quoted.group(1)).decode(), errors)
     effects = ['program ' + path.read_bytes().decode() for path in calls.iterdir()] + ['file %s: %s' % (path, path.read_bytes().decode()) for path in files] + \
-              ['output ' + result.stdout.decode(), 'errors ' + result.stderr.decode()]
+              ['output ' + result.stdout.decode(), 'errors ' + errors]
     return [effect.replace(str(folder), '') for effect in effects]
 
 
@@ -252,8 +267,8 @@ async def _run(shell, command, values, kind, folder):
 @pytest.mark.parametrize('shell', SHELLS)
 async def test_a_command_for_sh_does_the_same_with_every_value(places, tmp_path, shell, kind):
     """Once with a plain word for each value, once with a value that has every odd character, each with an n after it: some shells
-    print \\n as a new line. Only the value itself is another one."""
-    commands = {}
+    print \\n as a new line, and once with a value that looks like an option. Only the value itself is another one."""
+    commands, used = {}, set()
     for place in places:
         rest = ''.join('%sn' % character for character in ODD if has_form(place.trait, 'x%sn' % character))
         if place.name == 'sh' and (rest or place.trait not in FORMS):
@@ -262,16 +277,33 @@ async def test_a_command_for_sh_does_the_same_with_every_value(places, tmp_path,
         numbers = dict.fromkeys(set(_traits(command)) - set(rests), '9' * 20)
         plain = {trait: 'value%dx' % index for index, trait in enumerate(rests)}
         odd = {trait: plain[trait] + rests[trait] for trait in rests}
-        expected = await _run(shell, command, {**plain, **numbers}, kind, tmp_path / ('%d-plain' % number))
-        for trait in rests:
-            expected = [effect.replace(plain[trait], odd[trait]) for effect in expected]
-        effects = await _run(shell, command, {**odd, **numbers}, kind, tmp_path / ('%d-odd' % number))
-        assert sorted(effects) == sorted(expected), HOW
-        started = {(re.match('program ([^<]*)', effect).group(1), 'value' in effect) for effect in effects if effect.startswith('program ')}
+        option = {trait: '-n' + 'n' * index for index, trait in enumerate(rests)}  # echo does not print this
+        effects = await _run(shell, command, {**plain, **numbers}, kind, tmp_path / ('%d-plain' % number))
+        for name, others in (('odd', odd), ('option', {trait: value for trait, value in option.items() if has_form(trait, value)})):
+            expected = effects
+            for trait, value in others.items():
+                expected = [effect.replace(plain[trait], value) for effect in expected]
+            assert sorted(await _run(shell, command, {**plain, **others, **numbers}, kind, tmp_path / ('%d-%s' % (number, name)))) == sorted(expected), HOW
+        started = [(re.match('program ([^< ]*)', effect).group(1), re.findall('<(.*?)>', effect)) for effect in effects if effect.startswith('program ')]
         assert {name for name, _ in started} <= TAKES_ARGUMENT | OTHER_PROGRAMS, NEW_PROGRAM % command
-        assert {name for name, has_text in started if has_text} <= TAKES_ARGUMENT, NEW_PROGRAM % command
+        assert {name for name, arguments in started if 'value' in ''.join(arguments)} <= TAKES_ARGUMENT, NEW_PROGRAM % command
+        before = [(name, arguments[:index]) for name, arguments in started for index, argument in enumerate(arguments) if argument.startswith('value')]
+        used |= {(name, *others[-1:]) for name, others in before if '--' not in others}
+    assert used <= TAKES_VALUE, 'A value can begin with -. Put -- before it, or add the option before it to the list at the top of this file.'
+    assert not TAKES_VALUE - used, 'No command uses these any more.'
     assert len(commands) >= 8 and SHELLS, len(commands)
     assert not [name for name in TAKES_ARGUMENT | OTHER_PROGRAMS if not re.search(r'\b%s\b' % name, ' '.join(commands))], 'No command starts these any more.'
+
+
+CONSTANT = r"""\s+(?:'[^'\\]*'|"[^"\\$`#]*"|(?!-)[\w./:=*-]+)"""
+
+
+async def test_no_command_for_sh_gives_echo_more_than_a_constant(executors):
+    """Some shells read a backslash in what echo prints, others do not, and an option is not printed. printf '%s\\n' prints every
+    text as it is."""
+    commands = [command for _, executor in executors if executor.name.strip() == 'sh' for command in (executor.test, *executor.cleanup)]
+    assert not [command for command in commands if re.search(r'\becho\b(?!(?:%s)*\s*(?:$|[;|&)>]))' % CONSTANT, command)], HOW
+    assert len(commands) >= 40, len(commands)
 
 
 async def test_the_forms_are_those_of_values_in_commands(places):
@@ -311,8 +343,8 @@ async def test_a_search_gives_all_its_facts_whatever_the_id_of_the_process(execu
         looks_for = {trait for parser in executor.parsers for config in parser.parserconfigs for trait in (config.source, config.target)}
         for value in {next(value for value in PROCESS_IDS if character in value) for character in '+/-_=f'}:
             process = dict(entity_id=value, pid=42, name='a.exe', parent=dict(entity_id=value))
-            found, _ = await _parse(executor, value, json.dumps(dict(_id='1', _source=dict(process=process, user=dict(domain='a', name='b')))))
-            assert looks_for <= {fact.trait for fact in found}, value
+            link = await _parse(executor, value, json.dumps(dict(_id='1', _source=dict(process=process, user=dict(domain='a', name='b')))))
+            assert looks_for <= {fact.trait for fact in link.facts}, value
 
 
 def test_each_parser_has_an_example():
@@ -320,13 +352,12 @@ def test_each_parser_has_an_example():
 
 
 async def _parse(executor, value, output=None):
-    """What core learns from a command that prints this value, or exactly this output: the facts of its link, and the facts that
-    the link was built with."""
+    """What core learns from a command that prints this value, or exactly this output: a link with its facts and relationships."""
     link = Link(command='', paw='bluepaw', ability=MagicMock(ability_id='any'), executor=executor, status=0)
     link.used = [Fact(trait, 'given') for trait in dict.fromkeys(_traits(executor.command))]
     for parser in executor.parsers:
         await link.parse(None, BaseWorld.encode_string(output or OUTPUTS[parser.module](value)))
-    return link.facts, link.used
+    return link
 
 
 async def test_the_parsers_find_only_values_with_their_form(executors, monkeypatch):
@@ -343,12 +374,12 @@ async def test_the_parsers_find_only_values_with_their_form(executors, monkeypat
         with monkeypatch.context() as patch:
             for trait in looks_for:
                 patch.setitem(FORMS, trait, WHOLE_NUMBER)
-            facts, _ = await _parse(executor, '42')
-            assert looks_for <= {fact.trait for fact in facts}, ability_id
+            link = await _parse(executor, '42')
+            assert looks_for <= {fact.trait for fact in link.facts}, ability_id
             for character in string.punctuation:
-                facts, used = await _parse(executor, 'a%sb' % character)
-                assert not [(fact.trait, fact.value) for fact in facts + used if fact.value != 'given' and not has_form(fact.trait, fact.value)], ability_id
-                assert {fact.trait for fact in used if fact.value == 'given'} == set(_traits(executor.command))
+                link = await _parse(executor, 'a%sb' % character)
+                assert not [(fact.trait, fact.value) for fact in link.facts + link.used if fact.value != 'given' and not has_form(fact.trait, fact.value)], ability_id
+                assert {fact.trait for fact in link.used if fact.value == 'given'} == set(_traits(executor.command))
     assert parsed == PARSERS
 
 
@@ -361,30 +392,128 @@ async def test_the_log_says_that_a_parser_left_something_out(executors, caplog):
     assert 'forty-two!' not in caplog.text
 
 
-CRONTAB = '''#!/bin/sh
-case "$3" in -l) cat "$CRON_JOBS" ;; *) cp "$3" "$CRON_JOBS" ;; esac
+# What the commands below ask for the users and their jobs: there is one user, whose crontab is a file of the test. rm only takes
+# files of the test, so that a wrong command does no harm.
+SYSTEM = '''#!/bin/sh
+case "${0##*/} $3" in
+  getent*) echo someone:x ;;
+  dscl*) echo someone ;;
+  'crontab -l') cat "$CRONTAB" ;;
+  crontab*) cp "$3" "$CRONTAB" ;;
+  rm*) for path; do case "$path" in "$FOLDER"/*) ;; /*) exit 1 ;; esac; done; exec /bin/rm "$@" ;;
+esac
 '''
 
 
+@pytest.fixture
+def run(tmp_path):
+    """Run a command in a real shell with the real programs of this machine, and return its output."""
+    programs, work = tmp_path / 'programs', tmp_path / 'work'
+    programs.mkdir()
+    work.mkdir()
+    for name in ('getent', 'dscl', 'crontab', 'rm'):
+        (programs / name).write_text(SYSTEM)
+        (programs / name).chmod(0o755)
+    env = dict(LANG='en_US.UTF-8', HOME=str(tmp_path), FOLDER=str(tmp_path), CRONTAB=str(tmp_path / 'crontab'), PATH=os.pathsep.join([str(programs), os.environ['PATH']]))
+
+    async def _run_command(shell, command, values=()):
+        built = await _build(_move(command, tmp_path), dict(values), 'sh')
+        return subprocess.run([shutil.which(shell), '-c', built], cwd=work, env=env, capture_output=True, timeout=60).stdout.decode()
+    return _run_command
+
+
+WHITE_SPACE = [chr(code) for code in range(sys.maxunicode) if chr(code).isspace() and chr(code) != '\n']  # what a parser and core cut
+BESIDE = [other for space in WHITE_SPACE for other in (chr(ord(space) - 1), chr(ord(space) + 1)) if not other.isspace()]  # what nobody cuts
+
+
 @pytest.mark.parametrize('platform', ['linux', 'darwin'])
-async def test_a_cron_job_is_removed_whatever_its_text(services, executors, tmp_path, platform):
-    """The real command of the ability in a real shell, with a crontab that is only a file, for each job as the search for new
-    jobs reports it. Every other job stays, also one whose text is a part of the job or the other way round."""
-    jobs = ['* * * * * a%sb' % character for character in string.punctuation] + ['* * * * * a\\%sb' % character for character in string.punctuation] + \
-           ['* * * * * "a" \'b\' $c', '0 5 * * 1 x$', '@daily [ -x a ] && (b; c) | d > /dev/null 2>&1', '* * * * * a', '* * * * *  a', '* * * * * a > b',
-            '* * * * * a > b > c', '  0 0 * * * a\t', '0 0 * * * \ta', '0 1 * * * twice', '0 1 * * * twice']
-    find, = (executor for ability_id, executor in executors if ability_id == FIND_CRON_JOBS and executor.platform == platform)
-    crontab, saved = tmp_path / 'crontab', tmp_path / 'jobs'
-    crontab.write_text(CRONTAB)
-    crontab.chmod(0o755)
-    agent = await services['data_svc'].store(Agent(paw='bluepaw', group='blue', platform=platform, executors=['sh']))
-    env = dict(os.environ, HOME=str(tmp_path), PATH=os.pathsep.join([str(tmp_path), os.environ['PATH']]), CRON_JOBS=str(saved))
-    for job in jobs:
-        saved.write_text('\n'.join(jobs) + '\n')
-        facts, _ = await _parse(find, job, 'someone>%s' % job.strip())
-        link, = await services['rest_svc'].task_agent_with_ability(agent.paw, REMOVE_CRON_JOB, 'plain-text', facts)
-        result = subprocess.run(['sh', '-c', BaseWorld.decode_bytes(link.command)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
-        assert saved.read_text().splitlines() == [other for other in jobs if other != job], (job, result.stderr)
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_new_cron_job_is_found_and_removed_whatever_its_text(executors, run, tmp_path, shell, platform):
+    """From the crontab through the search, its parser and the command that removes a job. Every job that was there before stays as
+    it is, also one that is a new job with one character more."""
+    know, find, remove = (next(executor for ability_id, executor in executors if ability_id == wanted and executor.platform == platform)
+                          for wanted in (KNOW_CRON_JOBS, FIND_CRON_JOBS, REMOVE_CRON_JOB))
+    characters = string.punctuation.replace('#', '')  # the search leaves out every line that has a #
+    new = ['* * * * * a%sb' % character for character in characters] + ['* * * * * a\\%sb' % character for character in characters + string.digits] + \
+          ['* * * * * %s' % ''.join('\\%s' % letter for letter in string.ascii_letters), '* * * * * "a" \'b\' $c', '0 5 * * 1 x$',
+           '@daily [ -x a ] && (b; c) | d > /dev/null 2>&1', '* * * * * a', '* * * * *  a', '* * * * * a > b > c', '0 1 * * * twice', '0 1 * * * twice'] + \
+          ['%s0 %d * * * a%s' % (space, number, space * 2) for number, space in enumerate(WHITE_SPACE)]
+    old = ['\t0 2 * * * stays \r'] + [job.strip() + more for number, job in enumerate(new) for more in ('x', BESIDE[number % len(BESIDE)])]
+    crontab = tmp_path / 'crontab'
+    crontab.write_bytes('\n'.join(old + ['']).encode())
+    await run(shell, know.test)
+    crontab.write_bytes('\n'.join(old[:9] + new + old[9:] + ['']).encode())
+    link = await _parse(find, None, await run(shell, find.test))
+    found = [(relationship.source.value, relationship.target.value) for relationship in link.relationships]
+    assert sorted(found) == sorted(('someone', job.strip()) for job in new)
+    for user, job in found:
+        await run(shell, remove.test, {'host.user.name': user, 'host.new.cronjob': job})
+    assert crontab.read_bytes().decode().split('\n') == old + ['']
+    assert len(WHITE_SPACE) >= 28 and len(BESIDE) >= 20
+
+
+# What a name can have in it. A report has one line for each name and > after it, and TEXT says which quotes no name has.
+NAMES = ['two words', 'two  words', 'a\\tb', 'a\\nb', 'a\\101b', 'a\\b', 'ab', 'a*b', 'a?b', 'a[1]b', 'a1b', '-n',
+         ''.join('%sn' % character for character in ODD if character not in '/>\n' and TEXT.fullmatch(character))]
+
+
+def _get_content(path):
+    return path.read_bytes() if path.is_file() else {inside.name: inside.read_bytes() for inside in path.iterdir()}
+
+
+@pytest.mark.parametrize('kind', ['file', 'directory'])
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, run, tmp_path, shell, kind):
+    """Every ability that reports a hash or a backup, for each path that a user gives, in which * is any text, or for the files that
+    it finds itself. Then the abilities that take what it has reported."""
+    path_trait, hash_trait = '%s.sensitive.path' % kind, '%s.sensitive.hash' % kind
+    here = [executor for _, executor in executors if executor.platform == PLATFORM and executor.name.strip() == 'sh']
+    reports = [(executor, config.target) for executor in here for parser in executor.parsers if parser.module in PARSERS
+               for config in parser.parserconfigs if config.source == path_trait]
+    takes = {target: next(executor.test for executor in here if set(_traits(executor.test)) == {path_trait, target}) for _, target in reports}
+    backup_trait, = set(takes) - {hash_trait}
+    folder, homes = tmp_path / 'things', [tmp_path / name for name in ('home/someone', 'root', 'Users/someone', 'var/root')]
+    things, other = [folder / name for name in NAMES], folder / 'other'
+    for path in (folder, *homes):
+        path.mkdir(parents=True)
+    for thing in things:
+        if kind == 'file':
+            thing.write_text(thing.name)
+        else:
+            thing.mkdir()
+            if thing != things[0]:  # one directory is empty
+                (thing / 'two words').write_text(thing.name)
+    other.mkdir() if kind == 'file' else other.write_text('')
+    contents = [_get_content(thing) for thing in things]
+
+    found = {target: {} for target in takes}
+    for executor, target in reports:
+        for given in NAMES + ['*'] if path_trait in _traits(executor.test) else [None]:
+            output = await run(shell, executor.test, {path_trait: folder / (given or '')})
+            pairs = [(relationship.source.value, relationship.target.value) for relationship in (await _parse(executor, None, output)).relationships]
+            if given:
+                named = re.compile('.*'.join(re.escape(part) for part in given.split('*')), re.DOTALL)
+                expected = [thing for thing in things if named.fullmatch(thing.name)]
+            else:
+                expected = [path for top in (*homes, tmp_path / 'etc') for path in top.rglob('*')]
+            assert sorted(path for path, _ in pairs) == sorted(map(str, expected)) != [], (given, executor.test)
+            found[target].update(pairs)
+    assert set(found[hash_trait]) == set(found[backup_trait]) and len(found[hash_trait]) >= len(NAMES)
+
+    for path, known in found[hash_trait].items():
+        before = _get_content(pathlib.Path(path))
+        assert not await run(shell, takes[hash_trait], {path_trait: path, hash_trait: known})
+        pathlib.Path(path, *(['new'] if kind == 'directory' else [])).write_text('other')
+        assert await run(shell, takes[hash_trait], {path_trait: path, hash_trait: known}) == path + '\n'
+        await run(shell, takes[backup_trait], {path_trait: path, backup_trait: found[backup_trait][path]})
+        assert _get_content(pathlib.Path(path)) == before, path
+
+    for executor, target in reports:
+        await run(shell, executor.test, {path_trait: folder / '*'})
+        for command, name in itertools.product(executor.cleanup, NAMES):
+            await run(shell, command, {path_trait: folder / name})
+        assert [_get_content(thing) for thing in things] == contents
+        assert target == hash_trait or not (tmp_path / 'tmp' / 'sensitive_file_backups').exists()
 
 
 async def test_an_operation_asks_every_requirement_of_the_plugin(services):

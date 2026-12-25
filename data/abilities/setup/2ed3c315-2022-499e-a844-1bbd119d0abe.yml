@@ -10,57 +10,53 @@
     linux:
       sh:
         command: |
-          output="";
-          dir_path=$(echo "#{directory.sensitive.path}" | sed 's/\\\*/\*/g');
-          directories=$(find $dir_path -maxdepth 0 -type d 2>/dev/null);
-          for directory in $directories;
-            do if [ -z "$(ls -A $directory)" ]; then
-              touch "${directory}/.bak";
+          path=${0+#{directory.sensitive.path}};
+          IFS='';
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d 2>/dev/null | while read -r directory; do
+            if [ -z "$(ls -A -- "$directory")" ]; then
+              touch -- "$directory/.bak";
             fi;
-            tar -czf /tmp/dir_sens_comp -C $directory .;
+            (cd -- "$directory" && tar -czf /tmp/dir_sens_comp .);
             hash=$(sha256sum /tmp/dir_sens_comp | cut -d' ' -f1);
-            output="${output}${directory}>${hash}\n";
+            printf '%s>%s\n' "$directory" "$hash";
             rm -f /tmp/dir_sens_comp;
-          done;
-          echo $output | sed '/^[[:space:]]*$/d'
+          done
         parsers:
           plugins.response.app.parsers.key_value:
             - source: directory.sensitive.path
               edge: has_hash
               target: directory.sensitive.hash
         cleanup: |
-          dir_path=$(echo "#{directory.sensitive.path}" | sed 's/\\\*/\*/g');
-          directories=$(find $dir_path -maxdepth 0 -type d 2>/dev/null);
-          for directory in $directories;
-            do rm -f "${directory}/.bak";
-          done;
+          path=${0+#{directory.sensitive.path}};
+          IFS='';
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d 2>/dev/null | while read -r directory; do
+            rm -f -- "$directory/.bak";
+          done
     darwin:
       sh:
         command: |
-          output="";
-          dir_path=$(echo "#{directory.sensitive.path}" | sed 's/\\\*/\*/g');
-          directories=$(find $dir_path -maxdepth 0 -type d 2>/dev/null);
-          for directory in $directories;
-            do if [ -z "$(ls -A $directory)" ]; then
-              touch "${directory}/.bak";
+          path=${0+#{directory.sensitive.path}};
+          IFS='';
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d 2>/dev/null | while read -r directory; do
+            if [ -z "$(ls -A -- "$directory")" ]; then
+              touch -- "$directory/.bak";
             fi;
-            tar -cf - -C $directory . | gzip --no-name > /tmp/dir_sens_comp;
+            (cd -- "$directory" && tar -cf - .) | gzip --no-name > /tmp/dir_sens_comp;
             hash=$(shasum -a 256 /tmp/dir_sens_comp | cut -d' ' -f1);
-            output="${output}${directory}>${hash}\n";
+            printf '%s>%s\n' "$directory" "$hash";
             rm -f /tmp/dir_sens_comp;
-          done;
-          echo $output | sed '/^[[:space:]]*$/d'
+          done
         parsers:
           plugins.response.app.parsers.key_value:
             - source: directory.sensitive.path
               edge: has_hash
               target: directory.sensitive.hash
         cleanup: |
-          dir_path=$(echo "#{directory.sensitive.path}" | sed 's/\\\*/\*/g');
-          directories=$(find $dir_path -maxdepth 0 -type d 2>/dev/null);
-          for directory in $directories;
-            do rm -f "${directory}/.bak";
-          done;
+          path=${0+#{directory.sensitive.path}};
+          IFS='';
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d 2>/dev/null | while read -r directory; do
+            rm -f -- "$directory/.bak";
+          done
     windows:
       psh:
         command: |

@@ -10,14 +10,12 @@
     linux:
       sh:
         command: |
-          output="";
-          filepath=$(echo "#{file.sensitive.path}" | sed 's/\\\*/\*/g');
-          files=$(find $filepath -maxdepth 0 -type f 2>/dev/null);
-          for file in $files;
-            do hash=$(sha256sum $file | cut -d' ' -f1);
-            output="${output}${file}>${hash}\n";
-          done;
-          echo $output | sed '/^[[:space:]]*$/d'
+          path=${0+#{file.sensitive.path}};
+          IFS='';
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type f 2>/dev/null | while read -r file; do
+            hash=$(sha256sum -- "$file" | cut -d' ' -f1);
+            printf '%s>%s\n' "$file" "$hash";
+          done
         parsers:
           plugins.response.app.parsers.key_value:
             - source: file.sensitive.path
@@ -26,14 +24,12 @@
     darwin:
       sh:
         command: |
-          output="";
-          filepath=$(echo "#{file.sensitive.path}" | sed 's/\\\*/\*/g');
-          files=$(find $filepath -maxdepth 0 -type f 2>/dev/null);
-          for file in $files;
-            do hash=$(shasum -a 256 $file | cut -d' ' -f1);
-            output="${output}${file}>${hash}\n";
-          done;
-          echo $output | sed '/^[[:space:]]*$/d'
+          path=${0+#{file.sensitive.path}};
+          IFS='';
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type f 2>/dev/null | while read -r file; do
+            hash=$(shasum -a 256 -- "$file" | cut -d' ' -f1);
+            printf '%s>%s\n' "$file" "$hash";
+          done
         parsers:
           plugins.response.app.parsers.key_value:
             - source: file.sensitive.path

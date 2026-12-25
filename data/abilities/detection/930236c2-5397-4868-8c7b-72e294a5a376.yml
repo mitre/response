@@ -12,7 +12,7 @@
         command: |
           filepath=${0+#{file.sensitive.path}};
           hash=${0+#{file.sensitive.hash}};
-          if [ ! -f "$filepath" ] || [ "$(sha256sum "$filepath" | cut -d' ' -f1)" != "$hash" ];
+          if [ ! -f "$filepath" ] || [ "$(sha256sum -- "$filepath" | cut -d' ' -f1)" != "$hash" ];
             then printf '%s\n' "$filepath";
           fi
         parsers:
@@ -25,7 +25,7 @@
         command: |
           filepath=${0+#{file.sensitive.path}};
           hash=${0+#{file.sensitive.hash}};
-          if [ ! -f "$filepath" ] || [ "$(shasum -a 256 "$filepath" | cut -d' ' -f1)" != "$hash" ];
+          if [ ! -f "$filepath" ] || [ "$(shasum -a 256 -- "$filepath" | cut -d' ' -f1)" != "$hash" ];
             then printf '%s\n' "$filepath";
           fi
         parsers:

@@ -12,7 +12,6 @@
         command: |
           mkdir -p /tmp/sensitive_file_backups;
           user_profiles=".bashrc .bash_profile .bash_login .profile";
-          output="";
           home_dir=$(echo "/home/*" | sed 's/\\\*/\*/g');
           dirs=$(find $home_dir -maxdepth 0 -type d);
           dirs="${dirs} /root";
@@ -29,9 +28,8 @@
             fi;
             randname=$(head /dev/urandom | tr -dc A-Za-z0-9 | head -c 13);
             cp $file /tmp/sensitive_file_backups/$randname;
-            output="${output}${file}>${randname}\n";
-          done;
-          echo $output | sed '/^[[:space:]]*$/d'
+            printf '%s>%s\n' "$file" "$randname";
+          done
         parsers:
           plugins.response.app.parsers.key_value:
             - source: file.sensitive.path
@@ -61,7 +59,6 @@
         command: |
           mkdir -p /tmp/sensitive_file_backups;
           user_profiles=".bashrc .bash_profile .bash_login .profile";
-          output="";
           home_dir=$(echo "/Users/*" | sed 's/\\\*/\*/g');
           dirs=$(find $home_dir -maxdepth 0 -type d);
           dirs="${dirs} /var/root";
@@ -76,11 +73,10 @@
             do if [ ! -f $file ];
               then touch $file;
             fi;
-            randname=$(head /dev/urandom | LC_CTYPE=C tr -dc A-Za-z0-9 | head -c 13);
+            randname=$(head /dev/urandom | LC_ALL=C tr -dc A-Za-z0-9 | head -c 13);
             cp $file /tmp/sensitive_file_backups/$randname;
-            output="${output}${file}>${randname}\n";
-          done;
-          echo $output | sed '/^[[:space:]]*$/d'
+            printf '%s>%s\n' "$file" "$randname";
+          done
         parsers:
           plugins.response.app.parsers.key_value:
             - source: file.sensitive.path

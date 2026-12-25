@@ -11,15 +11,13 @@
       sh:
         command: |
           mkdir -p /tmp/sensitive_file_backups;
-          filepath=$(echo "#{file.sensitive.path}" | sed 's/\\\*/\*/g');
-          files=$(find $filepath -maxdepth 0 -type f 2>/dev/null);
-          output="";
-          for file in $files;
-            do randname=$(head /dev/urandom | tr -dc A-Za-z0-9 | head -c 13);
-            cp $file /tmp/sensitive_file_backups/$randname;
-            output="${output}${file}>${randname}\n";
-          done;
-          echo $output | sed '/^[[:space:]]*$/d'
+          path=${0+#{file.sensitive.path}};
+          IFS='';
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type f 2>/dev/null | while read -r file; do
+            randname=$(head /dev/urandom | tr -dc A-Za-z0-9 | head -c 13);
+            cp -- "$file" /tmp/sensitive_file_backups/$randname;
+            printf '%s>%s\n' "$file" "$randname";
+          done
         parsers:
           plugins.response.app.parsers.key_value:
             - source: file.sensitive.path
@@ -31,15 +29,13 @@
       sh:
         command: |
           mkdir -p /tmp/sensitive_file_backups;
-          filepath=$(echo "#{file.sensitive.path}" | sed 's/\\\*/\*/g');
-          files=$(find $filepath -maxdepth 0 -type f 2>/dev/null);
-          output="";
-          for file in $files;
-            do randname=$(head /dev/urandom | LC_CTYPE=C tr -dc A-Za-z0-9 | head -c 13);
-            cp $file /tmp/sensitive_file_backups/$randname;
-            output="${output}${file}>${randname}\n";
-          done;
-          echo $output | sed '/^[[:space:]]*$/d'
+          path=${0+#{file.sensitive.path}};
+          IFS='';
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type f 2>/dev/null | while read -r file; do
+            randname=$(head /dev/urandom | LC_ALL=C tr -dc A-Za-z0-9 | head -c 13);
+            cp -- "$file" /tmp/sensitive_file_backups/$randname;
+            printf '%s>%s\n' "$file" "$randname";
+          done
         parsers:
           plugins.response.app.parsers.key_value:
             - source: file.sensitive.path
