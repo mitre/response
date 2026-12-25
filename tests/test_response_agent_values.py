@@ -430,11 +430,11 @@ BESIDE = [other for space in WHITE_SPACE for other in (chr(ord(space) - 1), chr(
 @pytest.mark.parametrize('shell', SHELLS)
 async def test_a_new_cron_job_is_found_and_removed_whatever_its_text(executors, run, tmp_path, shell, platform):
     """From the crontab through the search, its parser and the command that removes a job. Every job that was there before stays as
-    it is, also one that is a new job with one character more."""
+    it is, also one that is a new job with one character more, and so does every comment."""
     know, find, remove = (next(executor for ability_id, executor in executors if ability_id == wanted and executor.platform == platform)
                           for wanted in (KNOW_CRON_JOBS, FIND_CRON_JOBS, REMOVE_CRON_JOB))
-    characters = string.punctuation.replace('#', '')  # the search leaves out every line that has a #
-    new = ['* * * * * a%sb' % character for character in characters] + ['* * * * * a\\%sb' % character for character in characters + string.digits] + \
+    new = ['* * * * * a%sb' % character for character in string.punctuation] + \
+          ['* * * * * a\\%sb' % character for character in string.punctuation + string.digits] + \
           ['* * * * * %s' % ''.join('\\%s' % letter for letter in string.ascii_letters), '* * * * * "a" \'b\' $c', '0 5 * * 1 x$',
            '@daily [ -x a ] && (b; c) | d > /dev/null 2>&1', '* * * * * a', '* * * * *  a', '* * * * * a > b > c', '0 1 * * * twice', '0 1 * * * twice'] + \
           ['%s0 %d * * * a%s' % (space, number, space * 2) for number, space in enumerate(WHITE_SPACE)]
@@ -442,6 +442,7 @@ async def test_a_new_cron_job_is_found_and_removed_whatever_its_text(executors, 
     crontab = tmp_path / 'crontab'
     crontab.write_bytes('\n'.join(old + ['']).encode())
     await run(shell, know.test)
+    old[1:1] = ['# 0 3 * * * a comment', ' \t# 0 3 * * * a comment']
     crontab.write_bytes('\n'.join(old[:9] + new + old[9:] + ['']).encode())
     link = await _parse(find, None, await run(shell, find.test))
     found = [(relationship.source.value, relationship.target.value) for relationship in link.relationships]

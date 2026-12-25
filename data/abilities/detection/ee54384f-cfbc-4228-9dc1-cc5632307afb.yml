@@ -14,7 +14,7 @@
           export LC_ALL=C;
           set -f;
           for user in $(getent passwd | cut -f1 -d:); do
-            $(crontab -u $user -l 2>/dev/null | grep -v '\#' | while read -r job; do
+            $(crontab -u $user -l 2>/dev/null | grep -v '^[[:space:]]*#' | while read -r job; do
               printf '%s>%s\n' "$user" "$job" >> /tmp/cron_jobs;
             done);
           done;
@@ -33,7 +33,7 @@
           export LC_ALL=C;
           set -f;
           for user in $(dscl . list /Users | grep -v "^_"); do
-            $(crontab -u $user -l 2>/dev/null | grep -v '\#' | while read -r job; do
+            $(crontab -u $user -l 2>/dev/null | grep -v '^[[:space:]]*#' | while read -r job; do
               printf '%s>%s\n' "$user" "$job" >> /tmp/cron_jobs;
             done);
           done;
