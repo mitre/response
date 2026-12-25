@@ -833,25 +833,29 @@ async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, 
         assert target == hash_trait or not (tmp_path / 'tmp' / 'sensitive_file_backups').exists()
 
 
-def _report(link, path):
-    """What the command of a link prints for a path: a hash or a backup that only its agent has, or that the path has changed."""
+def _report(link, paths):
+    """What the command of a link prints for each path: a hash or a backup that only its agent has for only this path, or that the path
+    has changed."""
     targets = [config.target for parser in link.executor.parsers for config in parser.parserconfigs]
-    return '\n'.join('%s>%s%s' % (path, link.paw, target.split('.')[-1]) if FORMS.get(target) is HASH_OR_BACKUP else path for target in targets)
+    return '\n'.join('%s>%s%s%s' % (path, link.paw, path.name, target.split('.')[-1]) if FORMS.get(target) is HASH_OR_BACKUP else str(path)
+                     for target in targets for path in paths)
 
 
 ONLY_FILES = pytest.mark.xfail(strict=True, raises=AssertionError, reason='A directory that a user names without * is reported when it changes, but not put back')
 
 
-@pytest.mark.parametrize('kind, given', [('file', '*'), ('file', 'watched'), ('directory', '*'), pytest.param('directory', 'watched', marks=ONLY_FILES)])
+@pytest.mark.parametrize('kind, given', [('file', '*'), ('file', None), ('directory', '*'), pytest.param('directory', None, marks=ONLY_FILES)])
 @pytest.mark.parametrize('platform', ['linux', 'darwin', 'windows'])
 async def test_an_operation_puts_back_what_a_user_names(services, run, tmp_path, platform, kind, given):
-    """With every ability that takes the path, from the search to the restore, whether the user gives the path itself or one with *.
-    An agent gets only a backup that it has made. One agent has made none, so it restores nothing. On the platform of this machine the
-    first agent does what its commands say."""
-    data_svc, planning_svc, path_trait, thing = services['data_svc'], PlanningService(), '%s.sensitive.path' % kind, tmp_path / 'work' / 'watched'
-    inside = thing if kind == 'file' else thing / 'inside'
-    inside.parent.mkdir(exist_ok=True)
-    inside.write_text('before')
+    """With every ability that takes the path, from the search to the restore, whether the user gives two paths themselves or one with *.
+    An agent gets only a backup that it has made, and only the one of the same path. One agent has made none, so it restores nothing. On the
+    platform of this machine the first agent does what its commands say."""
+    data_svc, planning_svc, path_trait = services['data_svc'], PlanningService(), '%s.sensitive.path' % kind
+    things = [tmp_path / 'work' / name for name in ('one', 'two')]
+    texts = {thing if kind == 'file' else thing / 'inside': 'before in %s' % thing.name for thing in things}
+    for path, text in texts.items():
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(text)
     abilities = [ability for ability in await data_svc.locate('abilities') for executor in ability.executors
                  if executor.platform == platform and path_trait in _traits(executor.test)]
     backup_trait, = {config.target for ability in abilities for executor in ability.executors for parser in executor.parsers
@@ -859,7 +863,8 @@ async def test_an_operation_puts_back_what_a_user_names(services, run, tmp_path,
     names = [executor.name for executor in abilities[0].executors if executor.platform == platform]
     first, _, without = agents = [await data_svc.store(Agent(paw=paw, group='blue', platform=platform, executors=names, privilege='Elevated'))
                                   for paw in ('first', 'second', 'without')]
-    source = await data_svc.store(Source(name='any', facts=[Fact(path_trait, str(thing.parent / given))]))
+    source = await data_svc.store(Source(name='any', facts=[Fact(path_trait, str(tmp_path / 'work' / given))] if given else
+                                         [Fact(path_trait, str(thing)) for thing in things]))
     operation = Operation(name='any', agents=agents, adversary=Adversary(), planner=Planner(), source=source)
     await operation._init_source()
 
@@ -871,20 +876,21 @@ async def test_an_operation_puts_back_what_a_user_names(services, run, tmp_path,
                 if agent is first and platform == PLATFORM:
                     output = await run('sh', link.executor.test, values)
                 else:
-                    output = '' if agent is without else _report(link, str(thing))
+                    output = '' if agent is without else _report(link, [thing for thing in things if thing.match(values[path_trait])])
                 if backup_trait in values:
                     restored.setdefault(agent.paw, []).append(values)
                 link.set_result(link.states['SUCCESS'], 0)
                 link.finish = link.get_current_timestamp()
                 operation.add_link(link)
                 await link.parse(operation, BaseWorld.encode_string(output))
-        if change:
-            inside.write_text(change)
+        for path in texts if change else ():
+            path.write_text(change)
     made = {fact.value: fact.collected_by for fact in await operation.all_facts() if fact.trait == backup_trait}
-    assert len(made) == len(agents) - 1
-    assert {paw: [(values[path_trait], made[values[backup_trait]]) for values in taken] for paw, taken in restored.items()} == \
-        {agent.paw: [(str(thing), [agent.paw])] for agent in agents if agent is not without}
-    assert platform != PLATFORM or inside.read_text() == 'before'
+    of_path = {relationship.target.value: relationship.source.value for relationship in await operation.all_relationships() if relationship.edge == 'has_backup'}
+    assert len(made) == len(things) * (len(agents) - 1)
+    assert {paw: sorted((values[path_trait], of_path[values[backup_trait]], made[values[backup_trait]]) for values in taken) for paw, taken in restored.items()} == \
+        {agent.paw: [(str(thing), str(thing), [agent.paw]) for thing in things] for agent in agents if agent is not without}
+    assert platform != PLATFORM or {path: path.read_text() for path in texts} == texts
 
 
 async def test_an_operation_asks_every_requirement_of_the_plugin(services):
