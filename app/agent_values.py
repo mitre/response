@@ -48,7 +48,7 @@ def get_traits_from_user(ability):
     return {match['source'] for requirement in ability.requirements if requirement.module == source_fact.__name__ for match in requirement.relationship_match}
 
 
-def cut(trait, value):
+def cut(trait: str, value: str) -> str:
     """The value without the white space at its ends. A text stays as it is, so that has_form does not take it for another one."""
     return value if FORMS.get(trait) is TEXT else value.strip()
 
