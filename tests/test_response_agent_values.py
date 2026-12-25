@@ -529,8 +529,8 @@ async def test_an_operation_asks_every_requirement_of_the_plugin(services):
             given, reported = '1%d' % checked, '2%d' % checked
             traits, others = set(_traits(executor.test)), [other.module for other in ability.requirements if other is not requirement]
             agent = Agent(paw='bluepaw', group='blue', platform=executor.platform, executors=[executor.name], privilege='Elevated')
-            operation = Operation(name='any', agents=[agent], adversary=Adversary(), planner=Planner(ignore_enforcement_modules=others),
-                                  source=Source(name='any', facts=[Fact(trait, given) for trait in traits]))
+            source = await data_svc.store(Source(name='any', facts=[Fact(trait, given) for trait in traits]))
+            operation = Operation(name='any', agents=[agent], adversary=Adversary(), planner=Planner(ignore_enforcement_modules=others), source=source)
             for trait in traits:
                 await knowledge_svc.add_fact(Fact(trait, reported, source=operation.id))
             for match in requirement.relationship_match:
