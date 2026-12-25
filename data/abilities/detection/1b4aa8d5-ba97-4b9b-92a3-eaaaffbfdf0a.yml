@@ -8,7 +8,7 @@
   repeatable: True
   platforms:
     windows:
-      psh, pwsh:
+      psh,pwsh:
         command: |
           function getFullList($portList){
               $final = @();

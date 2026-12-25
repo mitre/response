@@ -126,7 +126,7 @@ async def places(services):
         for executor in ability.executors:
             for command in (executor.test, *executor.cleanup, *(variation.command for variation in executor.variations)):
                 command = BaseWorld.decode_bytes(BaseWorld.encode_string(command))
-                found += [Place(ability.ability_id, executor.name.strip(), command, trait) for trait in dict.fromkeys(_traits(command)) if trait not in from_user]
+                found += [Place(ability.ability_id, executor.name, command, trait) for trait in dict.fromkeys(_traits(command)) if trait not in from_user]
     return found
 
 
@@ -207,7 +207,7 @@ async def test_what_only_a_user_gives_never_comes_from_an_agent(services):
     for ability in await data_svc.locate('abilities'):
         for executor in ability.executors:
             traits = set(_traits(executor.test))
-            agent = await data_svc.store(Agent(paw='bluepaw', group='blue', platform=executor.platform, executors=[executor.name.strip()], privilege='Elevated'))
+            agent = await data_svc.store(Agent(paw='bluepaw', group='blue', platform=executor.platform, executors=[executor.name], privilege='Elevated'))
             for from_user in traits & get_traits_from_user(ability):
                 reported = [Fact(trait, '42') for trait in traits]
                 assert not await response_svc.task_agent_with_step(agent, ability.ability_id, reported), (ability.ability_id, from_user)
@@ -302,9 +302,23 @@ CONSTANT = r"""\s+(?:'[^'\\]*'|"[^"\\$`#]*"|(?!-)[\w./:=*-]+)"""
 async def test_no_command_for_sh_gives_echo_more_than_a_constant(executors):
     """Some shells read a backslash in what echo prints, others do not, and an option is not printed. printf '%s\\n' prints every
     text as it is."""
-    commands = [command for _, executor in executors if executor.name.strip() == 'sh' for command in (executor.test, *executor.cleanup)]
+    commands = [command for _, executor in executors if executor.name == 'sh' for command in (executor.test, *executor.cleanup)]
     assert not [command for command in commands if re.search(r'\becho\b(?!(?:%s)*\s*(?:$|[;|&)>]))' % CONSTANT, command)], HOW
     assert len(commands) >= 40, len(commands)
+
+
+async def test_an_agent_with_one_executor_gets_each_command_for_it(services):
+    """For each name of an executor in the files. More than one can stand before a command, with a comma between them."""
+    checked = 0
+    for filename in ABILITY_FILES:
+        for ability in itertools.chain(*BaseWorld.strip_yml(filename)):
+            stored, = await services['data_svc'].locate('abilities', dict(ability_id=ability['id']))
+            for platform, executors in ability['platforms'].items():
+                for name in ','.join(executors).split(','):
+                    agent = Agent(paw='bluepaw', group='blue', platform=platform, executors=[name.strip()], privilege='Elevated')
+                    assert await agent.get_preferred_executor(stored), (ability['id'], name)
+                    checked += 1
+    assert checked >= 55, checked
 
 
 async def test_the_forms_are_those_of_values_in_commands(places):
@@ -472,7 +486,7 @@ async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, 
     """Every ability that reports a hash or a backup, for each path that a user gives, in which * is any text, or for the files that
     it finds itself. Then the abilities that take what it has reported."""
     path_trait, hash_trait = '%s.sensitive.path' % kind, '%s.sensitive.hash' % kind
-    here = [executor for _, executor in executors if executor.platform == PLATFORM and executor.name.strip() == 'sh']
+    here = [executor for _, executor in executors if executor.platform == PLATFORM and executor.name == 'sh']
     reports = [(executor, config.target) for executor in here for parser in executor.parsers if parser.module in PARSERS
                for config in parser.parserconfigs if config.source == path_trait]
     takes = {target: next(executor.test for executor in here if set(_traits(executor.test)) == {path_trait, target}) for _, target in reports}
