@@ -413,6 +413,18 @@ async def test_the_parsers_find_only_values_with_their_form(executors, monkeypat
     assert parsed == PARSERS
 
 
+async def test_an_empty_line_in_a_report_takes_nothing_away(executors):
+    """For every parser. Some commands for PowerShell end a line themselves, and PowerShell ends it once more."""
+    parsed = set()
+    for ability_id, executor in executors:
+        for module in {parser.module for parser in executor.parsers} & PARSERS:
+            expected, *others = [sorted((fact.trait, fact.value.strip()) for fact in (await _parse(executor, None, report % OUTPUTS[module]('42'))).facts)
+                                 for report in ('%s', '%s\n\n', '%s\n\r\n', '\r\n%s\r\n \r\n')]
+            assert expected and others == [expected] * len(others), (ability_id, module)
+            parsed.add(module)
+    assert parsed == PARSERS
+
+
 async def test_a_parser_takes_a_text_as_it_is_or_leaves_it_out(executors):
     """On each line of a report. Core cuts the white space at the ends of a value before it goes into a command, and what is left can be
     the name of something else. A carriage return is not tried, because it can belong to the end of the line."""
@@ -483,7 +495,7 @@ async def test_a_new_cron_job_is_found_and_removed_whatever_its_text(executors, 
     return in it."""
     know, find, remove = (next(executor for ability_id, executor in executors if ability_id == wanted and executor.platform == platform)
                           for wanted in (KNOW_CRON_JOBS, FIND_CRON_JOBS, REMOVE_CRON_JOB))
-    new = ['* * * * * a%sb' % character for character in string.punctuation] + \
+    new = ['* * * * * a%sb' % character for character in ODD if not character.isspace()] + \
           ['* * * * * a\\%sb' % character for character in string.punctuation + string.digits] + \
           ['* * * * * %s' % ''.join('\\%s' % letter for letter in string.ascii_letters), '* * * * * "a" \'b\' $c', '0 5 * * 1 x$',
            '@daily [ -x a ] && (b; c) | d > /dev/null 2>&1', '* * * * * a', '* * * * *  a', '* * * * * a > b > c', '0 1 * * * twice', '0 1 * * * twice'] + \
@@ -567,18 +579,25 @@ async def test_a_command_changes_nothing_when_what_a_value_names_is_not_there(pl
 
 @pytest.mark.parametrize('shell', SHELLS)
 async def test_a_search_has_no_hash_or_backup_of_something_else(executors, run, tmp_path, shell):
-    """Each command for sh that looks for what a user has named, when find gives a path and nobody can go there. The folder of the
-    agent is not taken instead."""
-    _write_program(tmp_path / AGENT / 'programs' / 'find', '#!/bin/sh\necho file/value\n')
+    """Each command for sh that looks for what a user has named, when find gives two paths and nobody can go to the second. Neither the
+    folder of the agent nor the first path is taken instead."""
+    _write_program(tmp_path / AGENT / 'programs' / 'find', '#!/bin/sh\ncase "$*" in *"-type d"*) echo directory ;; *) echo file ;; esac\necho file/value\n')
     (tmp_path / 'work' / 'file').write_text('')
-    before, checked = set(_get_files(tmp_path)), 0
+    (tmp_path / 'work' / 'directory').mkdir()
+    (tmp_path / 'work' / 'directory' / 'inside').write_text('')
+    checked = 0
     for _, executor in executors:
         targets = {config.target for parser in executor.parsers for config in parser.parserconfigs if FORMS.get(config.target) is HASH_OR_BACKUP}
         if executor.name == 'sh' and targets and _traits(executor.test):
-            output = await run(shell, executor.test, {trait: 'any' for trait in _traits(executor.test)})
+            before = set(_get_files(tmp_path))
+            output = await run(shell, executor.test, {trait: 'any' for trait in _traits(executor.test)}, LANGUAGES[0])
             assert 'file/value>' in output
-            assert not [path for path in set(_get_files(tmp_path)) - before if path.is_file()], executor.test
-            assert not [fact for fact in (await _parse(executor, None, output)).facts if fact.trait.endswith('.hash')], executor.test
+            reported = {relationship.source.value: relationship.target for relationship in (await _parse(executor, None, output)).relationships}
+            second = reported.pop('file/value', None)
+            assert not second or not second.trait.endswith('.hash'), executor.test
+            assert reported or executor.platform != PLATFORM, executor.test  # this system may not have the programs of the other one
+            made = {path.name for path in set(_get_files(tmp_path)) - before if path.is_file()}
+            assert made <= {target.value for target in reported.values()}, executor.test
             checked += 1
     assert checked >= 8, checked
 
