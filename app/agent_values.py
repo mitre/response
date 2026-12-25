@@ -15,11 +15,22 @@ A command for sh prints a text with printf, because some shells read a backslash
 only * has a meaning: it is any text. The ability "Hash Sensitive Files" shows how a command finds what is there. It leaves out a
 name with a line break, because a report has one line for each name.
 
-A command that puts a backup back looks first whether the file is there and has a size. If not, it changes nothing, says so in one
-line and fails: tar on macOS takes an empty file for an archive with nothing in it. A full disk leaves an empty file only of a small
-one, of a larger one it leaves the first part, and nothing shows that the rest of it is missing. A command that copies a file as a
-backup therefore keeps or reports the copy only when all of it could be written. It does not fail when it cannot copy one
-file of several, because core reads nothing from a command that has failed, also not the backups of the other files.
+The name of a backup says what it is, because nobody can see that later. tests/test_response_agent_values.py has the list of the ends.
+- .whole is a whole copy, .empty one of a file that was really empty. A .part.tar.gz or .part.zip does not hold everything, because the
+  agent could not read it all. A name without one of these is from an earlier version, and nobody knows if that backup is whole.
+- Only a command that has proved it writes .whole. A directory needs two proofs: the program that packs it has found no error, and it has
+  packed as many things as there are. A copy that could not be written, for example on a full disk, is removed and not reported, so that
+  the next ones have room. The command does not fail then, because core reads nothing from a command that has failed, also not the
+  backups of the other files.
+
+A command that puts a backup back loses nothing, whenever it ends:
+- It first makes everything ready in or beside the place that it is for, on the same disk. If something is wrong until then, it changes
+  nothing, says why in one line and fails. After that it only renames, and what was there before is removed at the end. A file is written
+  over only on Windows, or where nothing can be renamed. Then the whole backup is beside it, or what was in the file is saved first.
+- Only a directory whose backup is .whole loses what the backup does not have. With any other backup that stays.
+- It works with the backup in a directory of its own, sensitive_files_not_put_back, and brings it back when all is done. The clean-up
+  of an operation removes only the directory with the other backups.
+- It refuses a path that is a link now, a directory that holds the backup itself, and one with another disk mounted in it.
 """
 import logging
 import re

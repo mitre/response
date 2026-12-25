@@ -27,8 +27,13 @@
               then touch $file;
             fi;
             randname=$(head /dev/urandom | tr -dc A-Za-z0-9 | head -c 13);
-            if cp $file /tmp/sensitive_file_backups/$randname;
-              then printf '%s>%s\n' "$file" "$randname";
+            copy="/tmp/sensitive_file_backups/$randname";
+            if cp $file $copy && { [ -s $copy ] || [ ! -s $file ]; }; then
+              end=whole;
+              [ -s $copy ] || end=empty;
+              mv $copy $copy.$end && printf '%s>%s\n' "$file" "$randname.$end";
+            else
+              rm -f $copy;
             fi;
           done
         parsers:
@@ -75,8 +80,13 @@
               then touch $file;
             fi;
             randname=$(head /dev/urandom | LC_ALL=C tr -dc A-Za-z0-9 | head -c 13);
-            if cp $file /tmp/sensitive_file_backups/$randname;
-              then printf '%s>%s\n' "$file" "$randname";
+            copy="/tmp/sensitive_file_backups/$randname";
+            if cp $file $copy && { [ -s $copy ] || [ ! -s $file ]; }; then
+              end=whole;
+              [ -s $copy ] || end=empty;
+              mv $copy $copy.$end && printf '%s>%s\n' "$file" "$randname.$end";
+            else
+              rm -f $copy;
             fi;
           done
         parsers:

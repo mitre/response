@@ -4,7 +4,9 @@ Run from the caldera root, e.g. ``python -m pytest plugins/response/tests``.
 """
 import ast
 import base64
+import collections
 import copy
+import functools
 import glob
 import itertools
 import json
@@ -14,6 +16,8 @@ import re
 import resource
 import shutil
 import signal
+import socket
+import stat
 import string
 import subprocess
 import sys
@@ -50,6 +54,11 @@ PARSERS, REQUIREMENTS = ({'plugins.response.app.%s.%s' % (kind, os.path.splitext
 KNOW_CRON_JOBS, FIND_CRON_JOBS = 'ba907d7a-b334-47e7-b652-4e481b5aa534', 'ee54384f-cfbc-4228-9dc1-cc5632307afb'
 REMOVE_CRON_JOB = '32e563bb-ba06-4bcc-b817-fc2c434c0b66'
 BACKUPS = '/tmp/sensitive_file_backups/'  # where the commands for sh keep the backups that they report
+KEPT = '/tmp/sensitive_files_not_put_back'  # where a backup is while a command puts it back
+LOCK, LOCK_ON_WINDOWS = '.sensitive_directory_restore', '.sdr'  # where a command works in a directory that it puts back
+# What a backup is, by the end of its name.
+WHOLE, EMPTY, PART = ('.whole', '.whole.tar.gz', '.whole.zip'), ('.empty',), ('.part.tar.gz', '.part.zip')
+SYSTEM_FOLDERS = {'etc', 'home', 'root', 'tmp', 'var', 'Users'}  # that the commands for sh name
 EARLIER_LIST = '/tmp/baseline_cronjobs_list.txt'  # where earlier versions kept the known cron jobs
 VARIABLE = BasePlanningService.re_variable
 HOW = 'The top of app/agent_values.py says how a value goes into a command.'
@@ -66,17 +75,20 @@ BRACKETS = {'(': ')', '{': '}'}
 ODD = string.punctuation + string.whitespace + ''.join(quote for quote in QUOTES['psh'] if quote not in string.punctuation)
 END = 'ENDOFVALUE'
 # What a PowerShell command with a reported text may use. The code does not tell this.
-TAKES_TEXT = {'if', 'else', 'foreach', 'echo', 'Add-Content', 'Compress-Archive', 'Copy-Item', 'Expand-Archive', 'Get-ChildItem', 'Get-FileHash',
-              'Get-Item', 'New-Item', 'Out-Null', 'Remove-Item', 'Test-Path', 'Unregister-ScheduledTask', 'Where-Object', 'exit'}
+TAKES_TEXT = {'if', 'else', 'foreach', 'while', 'try', 'catch', 'function', 'return', 'echo', 'Add-Content', 'Compress-Archive', 'Copy-Item', 'Expand-Archive',
+              'Get-ChildItem', 'Get-FileHash', 'Get-Item', 'Move-Item', 'New-Item', 'Out-Null', 'Remove-Item', 'Rename-Item', 'Test-Path', 'Unregister-ScheduledTask',
+              'Where-Object', 'exit'}
 # The programs that a command for sh with a reported text may start. The first take the text as an argument, also one that is only -,
 # the others only do something else, because they read more than a text in it. The code does not tell this.
-TAKES_ARGUMENT, OTHER_PROGRAMS = {'cp', 'crontab', 'mkdir', 'rm', 'tar'}, {'awk', 'cut', 'gzip', 'sha256sum', 'shasum'}
+TAKES_ARGUMENT = {'cat', 'cp', 'crontab', 'find', 'mkdir', 'mv', 'rm', 'rmdir', 'tar', 'touch'}
+OTHER_PROGRAMS = {'awk', 'cut', 'gzip', 'mount', 'sed', 'sha256sum', 'shasum'}
 # The options with which a program takes the next argument as it is, also one that begins with -. The code does not tell this.
-TAKES_VALUE = {('crontab', '-u')}
+TAKES_VALUE = {('crontab', '-u'), ('find', '-name')}
 # How a command starts to put a file or a directory in a place. The code does not tell this.
 PUTS = re.compile(r'\b(cp|mv|cat(?=[^;|]*>)|tar -x\w*|Copy-Item|Move-Item|Expand-Archive)\b')
 SHELLS = [name for name in ('sh', 'bash', 'dash') if shutil.which(name)]
 PLATFORM = 'darwin' if sys.platform == 'darwin' else 'linux'
+AS_USER = pytest.mark.skipif(os.geteuid() == 0, reason='root can read and write every file')
 # What a command prints so that the parser finds this value at each place where it looks for one. The code does not tell this.
 OUTPUTS = {
     'plugins.response.app.parsers.basic_strip': str,
@@ -198,7 +210,7 @@ async def test_a_powershell_command_only_uses_what_takes_a_text_as_it_is(places)
     """Each command that a reported text stands in. It also calls no method, because the test does not know what that does."""
     used = set()
     for command in {place.command for place in places if place.name in ('psh', 'pwsh') and FORMS.get(place.trait, TEXT) in (TEXT, LINE)}:
-        words = {_get_word(command, start) for _, start in _read(command, 'psh')}
+        words = {_get_word(command, start) for _, start in _read(command, 'psh')} - set(re.findall(r'\bfunction (\w+)', command))
         assert not {word for word in words if re.match(r'[A-Za-z%?&.]', word)} - TAKES_TEXT, NEW_PROGRAM % command
         assert not re.search(r'(::|\.)\w+\(', command), command
         used |= words
@@ -227,6 +239,10 @@ async def test_what_only_a_user_gives_never_comes_from_an_agent(services):
 
 STAND_IN = '''#!/bin/sh
 { printf '%s' "${0##*/}"; for argument; do printf '<%s>' "$argument"; done; printf ' in %s' "$PWD"; } > "$CALLS/$$"
+case "${0##*/}" in
+  cat | mkdir) exec /bin/"${0##*/}" "$@" ;;  # without them a command does not come to its end
+  sed) exec /bin/cat > /dev/null ;;  # what writes to it must not fail
+esac
 '''
 
 
@@ -235,13 +251,21 @@ def _write_program(path, text):
     path.chmod(0o755)
 
 
+def _flatten(command):
+    return BaseWorld.decode_bytes(BaseWorld.encode_string(command))
+
+
 def _move(command, folder):
-    """The command as the agent gets it, on one line, with folders of the test for the folders of the system."""
+    """The command as the agent gets it, on one line, with folders of the test for the folders of the system. No other path may begin with
+    a /, because the command would change it on this machine."""
     def move(match):
         os.makedirs(os.path.dirname('%s%s' % (folder, match.group())), exist_ok=True)
         return '%s%s' % (folder, match.group())
 
-    return re.sub(r'''(?<=[\s"'])/(?!dev/)[\w/.-]+''', move, BaseWorld.decode_bytes(BaseWorld.encode_string(command)))
+    command = _flatten(command)
+    others = set(re.findall(r'''(?<=[\s"'=(])/(\w+)''', command)) - SYSTEM_FOLDERS - {'dev', 'proc'}
+    assert not others, 'Add these to SYSTEM_FOLDERS: %s' % others
+    return re.sub(r'(?<![\w}.])/(%s)\b[\w/.-]*' % '|'.join(SYSTEM_FOLDERS), move, command)
 
 
 async def _run(shell, command, values, kind, folder):
@@ -265,28 +289,32 @@ async def _run(shell, command, values, kind, folder):
         elif kind == 'file':
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('')
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
     result = subprocess.run([shutil.which(shell), '-c', built], cwd=work, env=dict(PATH=str(programs), CALLS=str(calls)), capture_output=True, timeout=60)
     files = [path for top in (system, work) for path in top.rglob('*') if path.is_file()]
     # An error has the number of a line, and bash can write a name in quotes of its own.
     errors = re.sub(r'(?m)(?<=: )(line )?\d+: ', '', result.stderr.decode())
     errors = re.sub(r"\$('(?:[^'\\]|\\.)*')", lambda quoted: ast.literal_eval('b' + quoted.group(1)).decode(), errors)
-    effects = ['program ' + path.read_bytes().decode() for path in calls.iterdir()] + ['file %s: %s' % (path, path.read_bytes().decode()) for path in files] + \
+    effects = ['program ' + path.read_bytes().decode() for path in calls.iterdir()] + \
+              ['file %s: %s' % (path, path.name != 'pid' and path.read_bytes().decode()) for path in files] + \
               ['output ' + result.stdout.decode(), 'errors ' + errors]
     return [effect.replace(str(folder), '') for effect in effects]
 
 
-@pytest.mark.parametrize('kind', ['file', 'directory', 'nothing'])
 @pytest.mark.parametrize('shell', SHELLS)
-async def test_a_command_for_sh_does_the_same_with_every_value(places, tmp_path, shell, kind):
+async def test_a_command_for_sh_does_the_same_with_every_value(places, tmp_path, shell):
     """Once with a plain word for each value, once with a value that has every odd character, each with an n after it: some shells
     print \\n as a new line, once with a value that looks like an option, and once with only -, which has a meaning of its own for some
-    commands. Only the value itself is another one."""
+    commands. Only the value itself is another one. What a path names is once a file, once a directory, and once nothing."""
     commands, used, takes_argument = {}, set(), set()
     for place in places:
-        rest = ''.join('%sn' % character for character in ODD if has_form(place.trait, 'x%sn' % character))
+        # A path stays in one directory, because a command can make something beside it
+        odd_ones = ODD.replace('/', '') if place.trait.endswith('.path') else ODD
+        rest = ''.join('%sn' % character for character in odd_ones if has_form(place.trait, 'x%sn' % character))
         if place.name == 'sh' and (rest or place.trait not in FORMS):
             commands.setdefault(place.command, {})[place.trait] = rest
-    for number, (command, rests) in enumerate(commands.items()):
+    for number, (kind, (command, rests)) in enumerate(itertools.product(('file', 'directory', 'nothing'), commands.items())):
         numbers = dict.fromkeys(set(_traits(command)) - set(rests), '9' * 20)
         plain = {trait: 'value%dx' % index for index, trait in enumerate(rests)}
         odd = {trait: plain[trait] + rests[trait] for trait in rests}
@@ -477,7 +505,7 @@ async def test_the_log_says_that_a_parser_left_something_out(executors, caplog):
 
 
 # In the folder of a test: what the agent has itself, and there the errors of its last command and the exit code.
-AGENT, ERRORS, EXIT_CODE = 'agent', 'agent/errors', 'agent/exit_code'
+AGENT, ERRORS, EXIT_CODE, STARTED = 'agent', 'agent/errors', 'agent/exit_code', 'agent/started'
 LANGUAGES = ['C', 'C.UTF-8']  # of the agent, which often has the first if the system has started it
 FULL_AT = 2 ** 16  # bytes of a file that a full disk still takes
 # What the commands below ask for the users and their jobs: there is one user, whose crontab is a file of the test. rm only takes
@@ -491,27 +519,57 @@ case "${0##*/} $3" in
   rm*) for path; do case "$path" in "$FOLDER"/*) ;; /*) exit 1 ;; esac; done; exec /bin/rm "$@" ;;
 esac
 '''
+# A program that changes something, also cat, because the shell has emptied a file for it. The one with the number STOP_AT, and everything
+# that works for the command, is killed before that.
+STOPS = '''#!/bin/sh
+printf x >> "$STARTED"
+[ "$(wc -c < "$STARTED")" -ne "$STOP_AT" ] || kill -9 0
+exec %s "$@"
+'''
+CHANGES_SOMETHING = ('cat', 'chmod', 'cp', 'mkdir', 'mv', 'rm', 'rmdir', 'tar', 'touch')
+# cp and tar on a disk that has room for ROOM bytes of backups. What does not fit any more is missing.
+SMALL_DISK = '''#!/bin/sh
+to=; for argument; do case "$before${0##*/}" in -czf* | *cp) to=$argument ;; esac; before=$argument; done
+%s "$@" || exit
+[ "$to" ] || exit 0
+room=$((ROOM - $(cat "$BACKUPS"/* | wc -c) + $(wc -c < "$to")))
+[ "$(wc -c < "$to")" -gt "$room" ] || exit 0
+[ "$room" -gt 0 ] || room=0
+head -c "$room" "$to" > "$STARTED"
+cat "$STARTED" > "$to"
+echo 'No space left on device' >&2
+exit 1
+'''
 
 
 @pytest.fixture
 def run(tmp_path):
     """Run a command in a real shell with the real programs of this machine, and return its output. Its errors and its exit code
-    are in files. With full_at no file gets larger than that: a program writes the first part and then gets an error, as on a full disk."""
+    are in files. With full_at no file gets larger than that: a program writes the first part and then gets an error, as on a full disk.
+    With room all backups together get no larger than that. With stop_at the command is killed before that change."""
     programs, work = tmp_path / AGENT / 'programs', tmp_path / 'work'
     programs.mkdir(parents=True)
     work.mkdir()
     for name in ('getent', 'dscl', 'crontab', 'rm'):
         _write_program(programs / name, SYSTEM)
+    for folder, text, names in (('stops', STOPS, CHANGES_SOMETHING), ('small', SMALL_DISK, ('cp', 'tar'))):
+        (tmp_path / AGENT / folder).mkdir()
+        for name in names:
+            _write_program(tmp_path / AGENT / folder / name, text % (programs / name if name == 'rm' else shutil.which(name)))
     env = dict(HOME=str(tmp_path / AGENT), OLDPWD=str(tmp_path), FOLDER=str(tmp_path), CRONTAB=str(tmp_path / 'crontab'), PATH=os.pathsep.join([str(programs), os.environ['PATH']]))
 
-    async def _run_command(shell, command, values=(), language=LANGUAGES[-1], full_at=None):
+    async def _run_command(shell, command, values=(), language=LANGUAGES[-1], full_at=None, room=None, stop_at=None):
         def fill_disk():
             signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
             resource.setrlimit(resource.RLIMIT_FSIZE, (full_at, full_at))
 
-        built = await _build(_move(command, tmp_path), dict(values), 'sh')
-        result = subprocess.run([shutil.which(shell), '-c', built], cwd=work, env=dict(env, LANG=language), capture_output=True, timeout=60,
-                                preexec_fn=fill_disk if full_at else None)
+        built, special = await _build(_move(command, tmp_path), dict(values), 'sh'), {}
+        if room or stop_at:
+            (tmp_path / STARTED).write_text('')
+            special = dict(ROOM=str(room), STOP_AT=str(stop_at), STARTED=str(tmp_path / STARTED), BACKUPS=str(_get_backups(tmp_path)),
+                           PATH=os.pathsep.join([str(tmp_path / AGENT / ('small' if room else 'stops')), env['PATH']]))
+        result = subprocess.run([shutil.which(shell), '-c', built], cwd=work, env=dict(env, LANG=language, **special), capture_output=True, timeout=60,
+                                preexec_fn=fill_disk if full_at else None, start_new_session=bool(stop_at))
         (tmp_path / ERRORS).write_bytes(result.stderr)
         (tmp_path / EXIT_CODE).write_text(str(result.returncode))
         return result.stdout.decode()
@@ -593,8 +651,15 @@ def _get_backups(folder):
     return pathlib.Path(_move(' ' + BACKUPS, folder).strip())
 
 
+def _get_kept(folder):
+    return pathlib.Path(_move(' ' + KEPT, folder).strip())
+
+
 def _get_files(folder):
-    return {path: path.is_file() and path.read_bytes() for path in folder.rglob('*') if path.relative_to(folder).parts[0] != AGENT}
+    """What is there. A backup can be at one of its two places."""
+    kept, backups = _get_kept(folder), _get_backups(folder)
+    return {backups / path.relative_to(kept) if path.is_relative_to(kept) else path: path.is_file() and path.read_bytes()
+            for path in folder.rglob('*') if path.relative_to(folder).parts[0] != AGENT and path != kept}
 
 
 @pytest.mark.parametrize('shell', SHELLS)
@@ -602,8 +667,7 @@ async def test_a_command_changes_nothing_when_what_a_value_names_is_not_there(pl
     """Each command for sh with a path or a user from a report. Once with a path that goes through a file, so that nobody can go there,
     also when mkdir says that it is there. Once with a path that is there, when nothing else is, for example the backup, and once when only
     the end of the backup is missing. A command that takes only a path has all that it needs then. No user has a crontab."""
-    _write_program(tmp_path / AGENT / 'programs' / 'mkdir', '#!/bin/sh\n')
-    backups = _get_backups(tmp_path)
+    mkdir, backups = tmp_path / AGENT / 'programs' / 'mkdir', _get_backups(tmp_path)
     (tmp_path / 'work' / 'file').write_text('')
     (tmp_path / 'work' / 'directory').mkdir()
     (tmp_path / 'work' / 'directory' / 'inside').write_text('')
@@ -618,6 +682,7 @@ async def test_a_command_changes_nothing_when_what_a_value_names_is_not_there(pl
         for values in ({trait: 'file/value' if trait in there else 'value' for trait in traits},
                        *({**dict.fromkeys(traits, other), **there} for other in others if traits - set(there))):
             before = _get_files(tmp_path)
+            _write_program(mkdir, '#!/bin/sh\n%s' % ('' if 'file/value' in values.values() else 'exec /bin/mkdir "$@"\n'))
             await run(shell, command, values)
             assert _get_files(tmp_path) == before, (command, values)
     assert len(commands) >= 7, len(commands)
@@ -635,92 +700,537 @@ def _get_restores(executors, names):
             if backups & set(_traits(command)) or command in executor.cleanup and PUTS.search(command)]
 
 
-async def _make_backup(run, executor, command, values, folder):
-    """A file with the text before in it that the command puts back, and the backup. A clean-up has what the command before it makes."""
-    if command in executor.cleanup:
-        watched, *others = {pathlib.Path(path) for path in re.findall(r'(?<=\s)%s/[\w/.-]+' % re.escape(str(folder)), _move(executor.test, folder))}
-        assert not others, 'This command uses more than one file. The test has to know which one the clean-up puts back.'
-        watched.write_text('before')
-        files = set(_get_files(folder))
-        await run('sh', executor.test, values)
-        backup, = set(_get_files(folder)) - files
-        return watched, backup
-    (trait, name), = ((trait, value) for trait, value in values.items() if trait.endswith('.path'))
-    path, backup = folder / 'work' / name, _get_backups(folder) / 'value'
-    watched = path if trait.startswith('file') else path / 'inside'
-    watched.parent.mkdir(exist_ok=True)
-    watched.write_text('before')
-    if watched == path:
-        shutil.copy(path, backup)
+WATCHED_FILES = ('home/someone/.profile', 'Users/someone/.profile', 'etc/hosts')  # what a command watches or changes by itself
+Case = namedtuple('Case', 'thing whole backup values')  # whole: the content that the backup has
+
+
+def _write_watched(folder, text='before'):
+    """Everything that a command can make a backup of, the same each time."""
+    for path in folder.iterdir():
+        if path.name not in (AGENT, 'crontab'):
+            _remove(path)
+    work = folder / 'work'
+    (work / 'directory' / 'two words' / 'deep').mkdir(parents=True)
+    (work / 'directory' / '.hidden').mkdir()
+    for path in (*(folder / name for name in WATCHED_FILES), work / 'file', work / 'directory' / 'inside', work / 'directory' / 'two words' / 'deep' / 'inside',
+                 work / 'directory' / '.hidden' / 'inside'):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    (work / 'directory' / 'link').symlink_to('inside')
+
+
+def _remove(path):
+    if path.is_dir() and not path.is_symlink():
+        for inside in (path, *path.rglob('*')):
+            if inside.is_dir() and not inside.is_symlink():
+                inside.chmod(0o700)
+        shutil.rmtree(path)
     else:
-        subprocess.run(['tar', '-czf', str(backup), '.'], cwd=path, check=True)
-    return watched, backup
+        path.unlink(missing_ok=True)
 
 
-@pytest.mark.parametrize('platform', ['linux', 'darwin'])
-@pytest.mark.parametrize('shell', SHELLS)
-async def test_a_backup_that_is_empty_or_missing_is_not_put_back(executors, run, tmp_path, shell, platform):
-    """Each command for sh that puts a backup back, also a clean-up. It changes nothing, it fails, and one line says why. With the
-    whole backup it does its work."""
-    wrong, restores = [], [(executor, command) for executor, command in _get_restores(executors, ['sh']) if executor.platform == platform]
-    for number, (executor, command) in enumerate(restores):
-        values = {trait: 'watched%d' % number if trait.endswith('.path') else 'value' for trait in _traits(executor.test)}
-        watched, backup = await _make_backup(run, executor, command, values, tmp_path)
-        whole = backup.read_bytes()
-        for state in ('empty', 'missing', 'whole'):
-            backup.unlink(missing_ok=True)
-            if state != 'missing':
-                backup.write_bytes(whole if state == 'whole' else b'')
-            watched.parent.mkdir(exist_ok=True)
-            watched.write_text('after')
-            before = _get_files(tmp_path)
-            output = await run(shell, command, values)
-            lines, failed = (output + (tmp_path / ERRORS).read_text()).splitlines(), _get_exit_code(tmp_path) != 0
-            if state == 'whole':
-                is_right = watched.read_text() == 'before' and not failed and not lines
-            else:
-                is_right = _get_files(tmp_path) == before and failed and len(lines) == 1 and re.search(r'\bbackup\b.*\bis missing or empty\b', lines[0])
-            if not is_right:
-                wrong.append((state, command, watched.exists() and watched.read_text(), failed, lines))
-        backup.unlink(missing_ok=True)
-    assert not wrong
-    assert len(restores) >= 3, len(restores)
-
-
-@pytest.mark.parametrize('platform', ['linux', 'darwin'])
-@pytest.mark.parametrize('shell', SHELLS)
-async def test_a_part_of_a_backup_is_never_put_back(executors, run, tmp_path, shell, platform):
-    """From each command for sh that makes a backup to each one that puts it back, a clean-up too. When the disk is full before the backup
-    is whole, everything that is watched stays as it is. With enough space the same commands put it back."""
+def _get_pairs(executors, platform=PLATFORM):
+    """Each command for sh that makes a backup, with each one that puts such a backup back, a clean-up too."""
     restores = [(executor, command) for executor, command in _get_restores(executors, ['sh']) if executor.platform == platform]
+    makers = [executor for _, executor in executors if executor.platform == platform and executor.name == 'sh']
+    return [(maker, command) for executor, command in restores for maker in makers
+            if {config.target for config in _get_backup_configs(maker)} & set(_traits(command)) or maker is executor and command in maker.cleanup]
+
+
+async def _back_up(run, maker, command, folder, shell='sh', **limits):
+    """What a command that puts something back gets from the one that has made the backup: what is watched, the backup, and the values."""
+    given, before = {trait: folder / 'work' / trait.split('.')[0] for trait in _traits(maker.test)}, set(folder.rglob('*'))
+    hosts = folder / 'etc' / 'hosts'
+    whole = _get_contents(hosts)
+    output = await run(shell, maker.test, given, **limits)
+    if command in maker.cleanup:
+        backup, = {path for path in set(folder.rglob('*')) - before if path.relative_to(folder).parts[0] != AGENT}
+        return Case(hosts, whole, backup, {})
+    for relationship in (await _parse(maker, None, output, _get_exit_code(folder))).relationships:
+        thing, backup = pathlib.Path(relationship.source.value), relationship.target
+        if thing in given.values() or str(thing.relative_to(folder)) in WATCHED_FILES:
+            return Case(thing, _get_contents(thing), _get_backups(folder) / backup.value, {relationship.source.trait: str(thing), backup.trait: backup.value})
+    raise AssertionError('No backup is reported by %s' % maker.test)
+
+
+def _get_contents(thing):
+    """The files of what is watched, by their names in it, without what nobody can read."""
+    paths = [thing] if thing.is_file() else thing.rglob('*')
+    return {str(path.relative_to(thing)): path.read_bytes() for path in paths if not path.is_symlink() and os.access(path, os.R_OK) and path.is_file()}
+
+
+def _change(thing, text='after'):
+    for path in ([thing] if thing.is_file() else [path for path in thing.rglob('*') if path.is_file()]):
+        path.write_text(text)
+
+
+def _get_backup(folder, case):
+    """The backup where it is now: in the folder of the agent, or at one of the two places."""
+    return next((path for path in (case.backup, _get_kept(folder) / case.backup.name) if path.exists()), None)
+
+
+async def _clean_up(run, executors):
+    """What an operation does at its end with the backups of everything that is watched."""
+    for maker in {id(maker): maker for maker, command in _get_pairs(executors) if command not in maker.cleanup}.values():
+        for command in maker.cleanup:
+            await run('sh', command, {trait: 'gone' for trait in _traits(command)})
+
+
+def _is_refused(folder, output, only_line=True):
+    """The command has failed, and the last line that it has printed says why nothing was changed."""
+    lines = (output + (folder / ERRORS).read_text()).splitlines()
+    return _get_exit_code(folder) > 0 and lines and re.match('Nothing was changed, because .+', lines[-1]) and (len(lines) == 1 or not only_line)
+
+
+# The states in which a backup cannot be put back. Each changes something and returns another path for the command, or nothing.
+def _let_the_backup_be_gone(case):
+    case.backup.unlink()
+
+
+def _let_the_backup_be_empty(case):
+    case.backup.write_bytes(b'')
+
+
+def _cut_the_backup(case, part=0.5):
+    content = case.backup.read_bytes()
+    case.backup.write_bytes(content[:int(len(content) * part) if part < 1 else -1])
+
+
+def _cut_the_backup_early(case):
+    _cut_the_backup(case, 0.05)
+
+
+def _cut_the_end_of_the_backup(case):
+    _cut_the_backup(case, 1)
+
+
+def _change_a_byte_of_the_backup(case):
+    content = bytearray(case.backup.read_bytes())
+    content[len(content) // 2] ^= 1
+    case.backup.write_bytes(content)
+
+
+def _put_a_link_there(case, more=''):
+    other = case.thing.with_name('elsewhere')
+    case.thing.rename(other)
+    case.thing.symlink_to(other)
+    return '%s%s' % (case.thing, more)
+
+
+def _put_another_kind_there(case):
+    was_file = case.thing.is_file()
+    _remove(case.thing)
+    path = case.thing / 'inside' if was_file else case.thing
+    path.parent.mkdir(exist_ok=True)
+    path.write_text('after')
+
+
+def _let_a_file_be_a_directory(case):
+    """In what is hidden, because a restore puts the rest away as it is."""
+    (case.thing / '.hidden' / 'inside').unlink()
+    (case.thing / '.hidden' / 'inside').mkdir()
+    (case.thing / '.hidden' / 'inside' / 'one').write_text('after')
+
+
+def _take_the_place_beside_it(case):
+    """Somebody has made a link with the name that the command uses, to a directory of somebody else."""
+    other = case.thing.with_name('elsewhere')
+    other.mkdir()
+    (other / 'new').write_text('after')
+    (case.thing / LOCK if case.thing.is_dir() else case.thing.with_name('.' + case.backup.name.replace('hosts_backup.whole', 'hosts_backup'))).symlink_to(other)
+
+
+def _leave_a_restore_that_was_broken_off(case):
+    (case.thing / LOCK / 'old').mkdir(parents=True)
+    (case.thing / LOCK / 'pid').write_text(NO_PROCESS)
+    (case.thing / LOCK / 'old' / 'inside').write_text('after')
+
+
+def _let_another_restore_work(case):
+    (case.thing / LOCK / 'new').mkdir(parents=True)
+    (case.thing / LOCK / 'pid').write_text(str(os.getpid()))
+
+
+def _close_the_directory_above(case):
+    _remove(case.thing)
+    case.thing.parent.chmod(0o555)
+
+
+NO_PROCESS = '99999999'
+OF_EACH = (_let_the_backup_be_gone, _let_the_backup_be_empty, _put_a_link_there, _put_another_kind_there, _take_the_place_beside_it,
+           *([_close_the_directory_above] if os.geteuid() else []))
+OF_A_DIRECTORY = (_cut_the_backup, _cut_the_backup_early, _cut_the_end_of_the_backup, _change_a_byte_of_the_backup, _let_a_file_be_a_directory,
+                  _leave_a_restore_that_was_broken_off, _let_another_restore_work,
+                  *(functools.partial(_put_a_link_there, more=more) for more in ('/', '//', '/.', '/./')))
+DAMAGE = (_let_the_backup_be_gone, _let_the_backup_be_empty, *OF_A_DIRECTORY[:4])
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_backup_that_cannot_be_put_back_changes_nothing(executors, run, tmp_path, shell):
+    """Each command for sh that puts a backup back, a clean-up too, after each command that makes such a backup, in each state in which it
+    cannot do that. Every file has the content that it had, the command fails, and one line says why. After the clean-up of the operation
+    the backup is still there, and it can be put back when what was wrong is gone."""
+    wrong, checked = [], 0
+    for maker, command in _get_pairs(executors):
+        is_directory = 'directory.sensitive.path' in _traits(command)
+        for state in OF_EACH + (OF_A_DIRECTORY if is_directory else ()):
+            _write_watched(tmp_path)
+            case = await _back_up(run, maker, command, tmp_path, shell)
+            _change(case.thing)
+            other, mode = state(case), case.thing.parent.stat().st_mode
+            before = _get_files(tmp_path)
+            output = await run(shell, command, {**case.values, **{trait: other for trait in case.values if other and trait.endswith('.path')}})
+            unchanged, checked = _get_files(tmp_path), checked + 1
+            if unchanged != before or not _is_refused(tmp_path, output, state not in (*DAMAGE[2:], _close_the_directory_above)):
+                wrong.append((state, command, output, (tmp_path / ERRORS).read_text(), set(unchanged.items()) ^ set(before.items())))
+            if state in DAMAGE or wrong:
+                continue
+            await _clean_up(run, executors)
+            case.thing.parent.chmod(mode | 0o700)
+            for path in (case.thing, *case.thing.parent.glob('.*hosts_backup'), *case.thing.parent.glob('.%s' % case.backup.name)):
+                _remove(path)
+            await run(shell, command, case.values)
+            if _get_contents(case.thing) != case.whole:
+                wrong.append((state, 'not at the second time', command, (tmp_path / ERRORS).read_text()))
+    assert not wrong
+    assert checked >= 28, checked
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_full_disk_takes_nothing_away(executors, run, tmp_path, shell):
+    """As above, when the disk is full before everything is ready. After the clean-up of the operation, and with room, the command does its
+    work. The backup of an earlier version does not take what it replaces."""
+    checked = 0
+    for (maker, command), of_earlier_version in itertools.product(_get_pairs(executors), (False, True)):
+        _write_watched(tmp_path, os.urandom(FULL_AT).hex())
+        case = await _back_up(run, maker, command, tmp_path, shell)
+        case = _give_the_name_of_an_earlier_version(case) if of_earlier_version else case
+        _change(case.thing)
+        before = _get_files(tmp_path)
+        output = await run(shell, command, case.values, full_at=FULL_AT)
+        assert _get_files(tmp_path) == before and _is_refused(tmp_path, output, False), (command, (tmp_path / ERRORS).read_text())
+        await _clean_up(run, executors)
+        await run(shell, command, case.values)
+        assert _get_exit_code(tmp_path) == 0 and _get_contents(case.thing) == case.whole, command
+        checked += 1
+    assert checked >= 8, checked
+
+
+def _give_the_name_of_an_earlier_version(case):
+    """The name of a backup without what it is."""
+    name = re.sub(r'\.(whole|part|empty)\b', '', case.backup.name)
+    assert name != case.backup.name
+    return case._replace(backup=case.backup.rename(case.backup.with_name(name)),
+                         values={trait: value if trait.endswith('.path') else name for trait, value in case.values.items()})
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_backup_of_an_earlier_version_takes_nothing_away(executors, run, tmp_path, shell):
+    """Nobody knows if such a backup is whole. It is put back, also twice. A file that it replaces is kept, each time with a name of its own,
+    and in a directory everything stays that is not in the backup."""
+    checked = 0
+    for maker, command in _get_pairs(executors):
+        _write_watched(tmp_path)
+        case = _give_the_name_of_an_earlier_version(await _back_up(run, maker, command, tmp_path, shell))
+        content, expected = case.backup.read_bytes(), dict(case.whole)
+        for text in ('after', 'later'):
+            _change(case.thing, text)
+            if case.thing.is_dir():
+                expected['two words/new'] = expected['new'] = text.encode()
+                (case.thing / 'two words' / 'new').write_text(text)
+                (case.thing / 'new').write_text(text)
+            case.backup.write_bytes(content)  # the clean-up needs it only once
+            await run(shell, command, case.values)
+            assert _get_exit_code(tmp_path) == 0 and _get_contents(case.thing) == expected, (command, (tmp_path / ERRORS).read_text())
+            assert case.thing.is_dir() or text.encode() in [path.read_bytes() for path in tmp_path.rglob('*replaced*')], command
+            assert case.thing.is_dir() or 'is kept in' in (tmp_path / ERRORS).read_text()
+        assert case.thing.is_dir() or len(list(tmp_path.rglob('*replaced*'))) == 2, command
+        checked += 1
+    assert checked >= 4, checked
+
+
+@pytest.mark.parametrize('old_name', [False, True])
+async def test_a_command_that_is_killed_takes_nothing_away(executors, run, tmp_path, old_name):
+    """Each command for sh that puts a backup back, a clean-up too, killed before each change that it makes. Everything from before is still
+    there, or everything from the backup is in its place. The backup is there too, until the clean-up of the hosts file is done. The same
+    holds when the command runs once more after that."""
+    checked = 0
+    for maker, command in _get_pairs(executors):
+        for stop_at in range(1, 200):
+            _write_watched(tmp_path)
+            case = await _back_up(run, maker, command, tmp_path)
+            case = _give_the_name_of_an_earlier_version(case) if old_name else case
+            content = case.backup.read_bytes()
+            _change(case.thing)
+            for name in ('new', 'two words/new', '.hidden/new') if case.thing.is_dir() else ():
+                (case.thing / name).write_text('new %s' % name)
+            before = collections.Counter(_get_contents(case.thing).values())
+            await run('sh', command, case.values, stop_at=stop_at)
+            is_over = _get_exit_code(tmp_path) != -signal.SIGKILL
+            for again in (False, True):
+                if again:
+                    await run('sh', command, case.values)
+                there = _get_contents(case.thing)
+                now = collections.Counter(path.read_bytes() for path in tmp_path.rglob('*')
+                                          if path.is_file() and not path.is_symlink() and path.relative_to(tmp_path).parts[0] != AGENT)
+                is_done = case.whole.items() <= there.items()
+                assert is_done or not before - now, (stop_at, again, before - now, sorted(there), case.whole, command)
+                backup = _get_backup(tmp_path, case)
+                assert backup and backup.read_bytes() == content or is_done and not case.values, (command, stop_at, again)
+            if is_over:
+                break
+            checked += 1
+        assert is_over and _get_contents(case.thing).items() >= case.whole.items(), command
+    assert checked >= 50, checked
+
+
+def _look_at(thing):
+    """The kind, mode, time and content of everything in what is watched."""
+    looks = {}
+    for path in (thing, *thing.rglob('*')):
+        status = path.lstat()
+        time = status.st_mtime_ns // 10 ** 9 if thing.is_dir() and path != thing else None  # macOS does not put back the time of the top
+        looks[str(path.relative_to(thing))] = (stat.filemode(status.st_mode), time, os.readlink(path) if path.is_symlink() else path.is_file() and path.read_bytes())
+    return looks
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_whole_backup_makes_it_as_it_was(executors, run, tmp_path, shell):
+    """From each command for sh that makes a backup to each that puts it back: names, links, modes, times, also of a directory that nobody
+    may write in. What is new is gone, apart from what is hidden at the top. No file that the commands made is left."""
+    checked = 0
+    for maker, command in _get_pairs(executors):
+        _write_watched(tmp_path)
+        directory = tmp_path / 'work' / 'directory'
+        for number, name in enumerate(NAMES):
+            (directory / name).mkdir(exist_ok=True)
+            (directory / name / name).write_text(name)
+            os.utime(directory / name / name, (number, number))
+        for path, mode in ((directory, 0o750), (directory / NAMES[0], 0o555 if os.geteuid() else 0o755), (directory / 'inside', 0o640),
+                           *((path, 0o666) for path in (tmp_path / 'work' / 'file', *map(tmp_path.joinpath, WATCHED_FILES)))):  # a copy has another one
+            path.chmod(mode)
+        os.utime(directory / 'two words', (1, 1))
+        around, before = set(_get_files(tmp_path)) - {tmp_path / 'home/someone/.profile'}, _look_at(tmp_path / 'etc' / 'hosts')
+        case = await _back_up(run, maker, command, tmp_path, shell)
+        assert case.backup.name.endswith(WHOLE), case.backup
+        around |= {path for path in _get_files(tmp_path) if path != case.backup or case.values}
+        before = _look_at(case.thing) if case.values else before
+        for path in list(case.thing.rglob('*')) if case.thing.is_dir() else ():
+            if path.is_dir() and not path.is_symlink():
+                path.chmod(0o755)
+                (path / 'new').write_text('new') if '.hidden' not in path.parts else None
+        _change(case.thing)
+        if case.thing.is_dir():
+            shutil.rmtree(case.thing / 'a*b')
+            case.thing.chmod(0o755)
+        await run(shell, command, case.values)
+        assert not (tmp_path / ERRORS).read_text() and _get_exit_code(tmp_path) == 0, (command, (tmp_path / ERRORS).read_text())
+        looks = _look_at(case.thing)
+        assert not {path: (before.get(path), looks.get(path)) for path in {*before, *looks} if before.get(path) != looks.get(path)}, command
+        assert set(_get_files(tmp_path)) ^ around == set() and not _get_kept(tmp_path).exists(), command
+        checked += 1
+    assert checked >= 4, checked
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_an_empty_file_has_a_backup_of_its_own_kind(executors, run, tmp_path, shell):
+    """An empty file is empty again after the change. A copy that is empty for another reason is no backup, and one that is not empty any
+    more is not put back."""
+    checked = 0
+    for maker, command in _get_pairs(executors):
+        if 'directory.sensitive.path' in _traits(command):
+            continue
+        _write_watched(tmp_path, '')
+        case = await _back_up(run, maker, command, tmp_path, shell)
+        assert case.backup.name.endswith(EMPTY) and case.backup.stat().st_size == 0, case
+        case.thing.write_text('after')
+        case.backup.write_text('something')
+        before = _get_files(tmp_path)
+        assert _is_refused(tmp_path, await run(shell, command, case.values)) and _get_files(tmp_path) == before, command
+        _get_backup(tmp_path, case).write_text('')
+        await run(shell, command, case.values)
+        assert _get_exit_code(tmp_path) == 0 and case.thing.read_text() == '', command
+
+        _write_watched(tmp_path)
+        _write_program(tmp_path / AGENT / 'programs' / 'cp', '#!/bin/sh\\nfor to; do :; done\\n: > "$to"\\n'.replace('\\n', '\n'))
+        before = set(_get_files(tmp_path))
+        output = await run(shell, maker.test, {trait: tmp_path / 'work' / 'file' for trait in _traits(maker.test)})
+        (tmp_path / AGENT / 'programs' / 'cp').unlink()
+        reported = [relationship.source.value for relationship in (await _parse(maker, None, output, _get_exit_code(tmp_path))).relationships]
+        assert not [path for path in reported if pathlib.Path(path).exists() and pathlib.Path(path).stat().st_size], maker.test
+        assert not [path for path in set(_get_files(tmp_path)) - before if path.is_file() and path.name.endswith(WHOLE) or path.name == 'hosts_copy'], maker.test
+        checked += 1
+    assert checked >= 3, checked
+
+
+@pytest.mark.parametrize('platform', ['linux', 'darwin'])
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_what_does_not_fit_leaves_room_for_the_others(executors, run, tmp_path, shell, platform):
+    """Each command for sh that reports a backup, on a disk that has no room for the first thing, but for all others. Nothing of the first
+    is left, and it is not reported."""
     makers = [executor for _, executor in executors if executor.platform == platform and executor.name == 'sh' and _get_backup_configs(executor)]
-    makers += [executor for executor, command in restores if command in executor.cleanup]
-    text = os.urandom(FULL_AT).hex()  # tar cannot make it smaller than FULL_AT
-    paths = {trait: tmp_path / 'work' / trait.split('.')[0] for trait in ('file.sensitive.path', 'directory.sensitive.path')}
-    watched = [tmp_path / name for name in ('home/someone/.profile', 'Users/someone/.profile', 'etc/profile', 'etc/hosts')] + \
-              [paths['file.sensitive.path'], paths['directory.sensitive.path'] / 'inside']
-    for maker, full_at in itertools.product(makers, (FULL_AT, None)):
-        for path in watched:
+    for maker in makers:
+        _write_watched(tmp_path)
+        things = [tmp_path / 'work' / trait.split('.')[0] / name for trait in _traits(maker.test) for name in ('1 large', '2', '3', '4')]
+        if things:
+            _remove(things[0].parent)
+        else:
+            things = [path for home in ('home/someone', 'Users/someone') for path in (tmp_path / home / '.bashrc', tmp_path / home / '.profile')]
+        for thing in things:
+            path = thing / 'inside' if 'directory.sensitive.path' in _traits(maker.test) else thing
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text)
-        values = {trait: paths.get(trait, 'value') for trait in _traits(maker.test)}
-        output = await run(shell, maker.test, values, LANGUAGES[0], full_at)
-        assert not full_at or (tmp_path / ERRORS).read_text(), 'This command has not found the disk full: %s' % maker.test
-        for path in watched if not full_at else ():
-            path.write_text('')
-        for relationship in (await _parse(maker, None, output, _get_exit_code(tmp_path))).relationships:
-            reported = {fact.trait: fact.value for fact in (relationship.source, relationship.target)}
-            for _, command in restores:
-                if set(_traits(command)) == set(reported):
-                    await run(shell, command, reported)
-        for command in maker.cleanup if not _get_backup_configs(maker) else ():
-            await run(shell, command, values)
-        whole = [path for path in watched if path.read_text().startswith(text)]
-        assert whole == watched if full_at else whole, (maker.test, whole)
-    assert len(makers) >= 4, len(makers)
+            path.write_text(os.urandom(2 ** 15).hex() if thing.name in ('1 large', '.bashrc') else thing.name)
+        output = await run(shell, maker.test, {trait: things[0].parent / '*' for trait in _traits(maker.test)}, LANGUAGES[0], room=2 ** 12)
+        assert 'No space left' in (tmp_path / ERRORS).read_text(), maker.test
+        relationships = (await _parse(maker, None, output, _get_exit_code(tmp_path))).relationships
+        reported = {pathlib.Path(relationship.source.value).name for relationship in relationships}
+        assert '1 large' not in reported and '.bashrc' not in reported, maker.test
+        assert reported >= ({'2', '3', '4'} if _traits(maker.test) else {'.profile'}), maker.test
+        assert {path.name for path in _get_backups(tmp_path).iterdir()} == {relationship.target.value for relationship in relationships}, maker.test
+    assert len(makers) >= 3, len(makers)
 
 
-AS_USER = pytest.mark.skipif(os.geteuid() == 0, reason='root can read and write every file')
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_backup_that_was_cut_short_is_none(executors, run, tmp_path, shell):
+    """Each command for sh that makes a backup, also for its own clean-up, when the disk is full before the backup is whole. No part of it is
+    left, and a clean-up has nothing to put back."""
+    pairs = _get_pairs(executors)
+    for maker, command in pairs:
+        _write_watched(tmp_path, os.urandom(FULL_AT).hex())
+        before = set(tmp_path.rglob('*'))
+        await run(shell, maker.test, {trait: tmp_path / 'work' / trait.split('.')[0] for trait in _traits(maker.test)}, full_at=FULL_AT)
+        assert (tmp_path / ERRORS).read_text(), 'This command has not found the disk full: %s' % maker.test
+        assert not [path for path in set(tmp_path.rglob('*')) - before if path.stat().st_size >= FULL_AT and path.is_file()], maker.test
+        if command in maker.cleanup:
+            now = _get_files(tmp_path)
+            assert _is_refused(tmp_path, await run(shell, command)) and _get_files(tmp_path) == now, command
+    assert len(pairs) >= 4, len(pairs)
+
+
+@pytest.mark.parametrize('what', [pytest.param('closed', marks=AS_USER), pytest.param('closed directory', marks=AS_USER), 'socket'])
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_directory_keeps_what_its_backup_does_not_have(executors, run, tmp_path, monkeypatch, shell, what):
+    """Something in the directory that cannot be packed, as the first, in the middle and as the last. The backup says so. What is in it is
+    put back, and everything else stays."""
+    (maker, command), = [pair for pair in _get_pairs(executors) if 'directory.sensitive.path' in _traits(pair[1])]
+    for name in ('0', 'm', 'z', 'two words/m'):
+        _write_watched(tmp_path)
+        directory = tmp_path / 'work' / 'directory'
+        for other in 'bn':
+            (directory / other).write_text('before')
+        whole, odd = _get_contents(directory), directory / name
+        if what == 'socket':
+            monkeypatch.chdir(odd.parent)  # the name of a socket is short
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(odd.name)
+        else:
+            closed = odd / 'inside' if what == 'closed directory' else odd
+            closed.parent.mkdir(exist_ok=True)
+            closed.write_text('secret')
+            odd.chmod(0)
+        case = await _back_up(run, maker, command, tmp_path, shell)
+        assert case.backup.name.endswith(PART), (name, case.backup)
+        for path in whole:
+            (directory / path).write_text('after')
+        (directory / 'new').write_text('new')
+        (directory / 'two words' / 'new').write_text('new')
+        await run(shell, command, case.values)
+        assert _get_exit_code(tmp_path) == 0 and 'may not hold everything' in (tmp_path / ERRORS).read_text(), (name, (tmp_path / ERRORS).read_text())
+        if what == 'socket':
+            assert odd.is_socket()
+        else:
+            assert stat.S_IMODE(odd.stat().st_mode) == 0
+            odd.chmod(0o700)
+            assert closed.read_text() == 'secret'
+            _remove(odd)
+        assert _get_contents(directory) == {**whole, 'new': b'new', 'two words/new': b'new'}, name
+
+
+@pytest.mark.parametrize('watched', ['tmp', 'tmp/sensitive_file_backups', 'work/../tmp', 'work/link', 'tmp/'])
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_directory_with_the_backups_in_it_stays_as_it_is(executors, run, tmp_path, shell, watched):
+    """The backup would be put away with the rest of the directory. Also when the command runs once more."""
+    (maker, command), = [pair for pair in _get_pairs(executors) if 'directory.sensitive.path' in _traits(pair[1])]
+    path_trait, = _traits(maker.test)
+    _write_watched(tmp_path)
+    _get_backups(tmp_path).mkdir(parents=True, exist_ok=True)
+    (tmp_path / 'work' / 'link').symlink_to(tmp_path / 'tmp')
+    for folder in (tmp_path / 'tmp', _get_backups(tmp_path)):
+        (folder / 'inside').write_text('before')
+    output = await run(shell, maker.test, {path_trait: tmp_path / 'tmp'})
+    name = output.strip().split('>')[-1]
+    assert name, (tmp_path / ERRORS).read_text()
+    for folder in (tmp_path / 'tmp', _get_backups(tmp_path)):
+        (folder / 'inside').write_text('after')
+    before = _get_files(tmp_path)
+    for _ in range(2):
+        output = await run(shell, command, {path_trait: '%s/%s' % (tmp_path, watched), 'directory.sensitive.backup': name})
+        assert _is_refused(tmp_path, output) and _get_files(tmp_path) == before, (tmp_path / ERRORS).read_text()
+
+
+async def test_a_restore_that_was_broken_off_early_blocks_nothing(executors, run, tmp_path):
+    """While a restore is there, no backup is made of it, and a backup that has one in it is not put back. When it had changed nothing and
+    is not at work any more, the next one takes its place."""
+    (maker, command), = [pair for pair in _get_pairs(executors) if 'directory.sensitive.path' in _traits(pair[1])]
+    _write_watched(tmp_path)
+    case = await _back_up(run, maker, command, tmp_path)
+    _change(case.thing)
+    (case.thing / LOCK / 'new' / 'closed').mkdir(parents=True)
+    (case.thing / LOCK / 'new' / 'inside').write_text('half')
+    path_trait, = _traits(maker.test)
+    assert not await run('sh', maker.test, {path_trait: case.thing}) and 'No backup of' in (tmp_path / ERRORS).read_text()
+    subprocess.run(['tar', '-czf', str(_get_backups(tmp_path) / 'odd.whole.tar.gz'), '.'], cwd=case.thing, check=True)
+    (case.thing / LOCK / 'pid').write_text(NO_PROCESS)
+    (case.thing / LOCK / 'new' / 'closed').chmod(0)
+    await run('sh', command, case.values)
+    assert _get_exit_code(tmp_path) == 0 and _get_contents(case.thing) == case.whole, (tmp_path / ERRORS).read_text()
+    before = _get_files(tmp_path)
+    assert _is_refused(tmp_path, await run('sh', command, {**case.values, 'directory.sensitive.backup': 'odd.whole.tar.gz'}))
+    assert _get_files(tmp_path) == before
+
+
+@AS_USER
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_file_in_a_closed_directory_is_put_back_or_stays(executors, run, tmp_path, shell):
+    """The file can be written, but nothing can be made beside it. When the disk is full then, it has its content again."""
+    checked = 0
+    for maker, command in _get_pairs(executors):
+        if 'directory.sensitive.path' in _traits(command):
+            continue
+        for full_at in (None, FULL_AT):
+            _write_watched(tmp_path, os.urandom(FULL_AT).hex())
+            case = await _back_up(run, maker, command, tmp_path, shell)
+            before = case.whole['.'].decode()
+            case.thing.write_text('after')
+            if case.thing.parent == tmp_path / 'work':
+                (tmp_path / 'closed').mkdir()
+                case = case._replace(thing=case.thing.rename(tmp_path / 'closed' / 'file'))
+                case.values.update({trait: str(case.thing) for trait in case.values if trait.endswith('.path')})
+            case.thing.parent.chmod(0o555)
+            await run(shell, command, case.values, full_at=full_at)
+            case.thing.parent.chmod(0o755)
+            assert (_get_exit_code(tmp_path) == 0) == (not full_at), (command, (tmp_path / ERRORS).read_text())
+            assert case.thing.read_text() == ('after' if full_at else before), command
+            assert not case.values or _get_backup(tmp_path, case).read_text() == before
+        checked += 1
+    assert checked >= 3, checked
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_place_for_backups_that_is_not_our_own_is_not_used(executors, run, tmp_path, shell):
+    """Another user of the computer can make a link with that name first. Nothing goes there, also when the command changes nothing."""
+    for maker, command in _get_pairs(executors):
+        _write_watched(tmp_path)
+        case = await _back_up(run, maker, command, tmp_path, shell)
+        other = tmp_path / 'elsewhere'
+        _put_another_kind_there(case)
+        other.mkdir()
+        _get_kept(tmp_path).parent.mkdir(exist_ok=True)
+        _get_kept(tmp_path).symlink_to(other)
+        assert _is_refused(tmp_path, await run(shell, command, case.values)) and not list(other.iterdir()), command
+        _remove(case.thing)
+        await run(shell, command, case.values)
+        assert _get_contents(case.thing) == case.whole and not list(other.iterdir()), command
 
 
 @AS_USER
@@ -777,30 +1287,66 @@ async def test_one_file_that_cannot_be_read_takes_no_other_away(executors, run, 
     assert len(checked) >= (6 if platform == PLATFORM else 3), len(checked)
 
 
+def _without_functions(command):
+    """What a command for PowerShell does by itself, in its order."""
+    read, at = _read(command, 'psh'), 0
+    kept = ''
+    while match := re.compile(r'function \w+(\([^)]*\))? \{').search(command, at):
+        kept, depth = kept + command[at:match.start()], len(read[match.start()][0])
+        at = next(index for index in range(match.end(), len(command)) if len(read[index][0]) == depth) + 1
+    return kept + command[at:]
+
+
 async def test_a_powershell_command_looks_at_a_backup_before_it_changes_something(executors):
     """Each command for PowerShell that puts a backup back, also a clean-up. PowerShell is not here to run it, so this asks for one way
-    to write it: the look at the size of the file comes first, and what follows takes the same file."""
-    restores = _get_restores(executors, ['psh', 'pwsh'])
-    for _, command in restores:
-        look = re.match(r'(\$\w+) = "[^"]+";\s*if \(-not \(Get-Item -LiteralPath \1 -Force -EA silentlycontinue\)\.Length\) '
-                        r'\{\s*echo "[^"]*\bbackup \1 is missing or empty\b[^"]*";\s*exit 1;\s*\};', command)
-        assert look, command
-        assert re.search(r'%s [^;|]*%s(?!\w)' % (PUTS.pattern, re.escape(look.group(1))), command[look.end():]), command
-        assert 'backup' not in re.sub(r'%s(?!\w)|#\{.*?\}' % re.escape(look.group(1)), '', command[look.end():]), command
+    to write it: the look at the size of the backup comes first, what is unpacked goes to a place of its own, what is copied or moved is
+    followed by the question whether that has worked, and only what the command has made is removed."""
+    restores, own = _get_restores(executors, ['psh', 'pwsh']), {'$stage', '$new', '$saved', '$backup', '$kept'}
+    for command in [_flatten(command) for _, command in restores]:
+        steps = _without_functions(command)
+        look = re.search(r'stop_here "the backup \$backup is missing or (empty|\$wrong)"', steps)
+        change = re.search(r'\b(Copy|Move|Remove|Rename|New)-Item\b|Expand-Archive', steps)
+        assert look and change and look.start() < change.start(), command
+        assert re.search(r'function stop_here\(\$why\) \{.*echo "Nothing was changed, because \$why\.";\s*exit 1;\s*\};', command), command
+        removed = re.findall(r'Remove-Item (?:-LiteralPath )?(\S+)', command)
+        assert removed and set(removed) <= own, command
+        for match in re.finditer(r'\b(Copy|Move)-Item ([^;]*);(\s*\}?;?\s*)(if \((?:-not )?\$\?\))?', command):
+            goes_back = '$thing.FullName -Destination $directory ' in match.group(2) or '$replaced -Destination $place' in match.group(2)
+            assert match.group(4) or goes_back, (match.group(), command)
+        for unpacked in re.finditer(r'Expand-Archive', command):
+            assert re.match(r'Expand-Archive -LiteralPath \$backup -DestinationPath "\$stage\\new" -ErrorAction Stop;\s*\} catch \{\s*undo ', command[unpacked.start():]), command
+            assert re.search(r'try \{\s*$', command[:unpacked.start()]), command
+            only_whole = steps.index("if ($name -like '*.whole.zip')")
+            assert steps.index('undo "the backup cannot be unpacked whole"') < only_whole < steps.index('"$stage\\old" -EA silentlycontinue -Force'), command
+            for question in ('$holds', '$links -contains $there.LinkType', "$links -contains $_.LinkType", 'Get-FileHash'):
+                assert question in steps[:steps.index('Expand-Archive')], (question, command)
+        assert "'SymbolicLink'" in command, command
     assert len(restores) >= 3, len(restores)
 
 
 async def test_a_powershell_command_keeps_or_reports_a_copy_only_when_it_has_worked(executors):
-    """Each command for PowerShell that copies a file as a backup, also when its clean-up puts it back. PowerShell is not here to run it, so
-    this asks for one way to write it: the next thing after the copy is the question whether it has worked, and nothing else comes from it."""
+    """Each command for PowerShell that makes a backup, also when its clean-up puts it back. PowerShell is not here to run it, so this asks for
+    one way to write it: a copy counts only when it has worked and has a size, or the file has none, and otherwise it is removed. A name
+    is reported only when the backup has got it. An archive is whole only when nothing was left out."""
     of_clean_up = [executor for executor, command in _get_restores(executors, ['psh', 'pwsh']) if command in executor.cleanup]
     makers = of_clean_up + [executor for _, executor in executors if executor.name in ('psh', 'pwsh') and _get_backup_configs(executor)]
-    commands = [executor.test for executor in makers if 'Copy-Item' in executor.test]
-    for command in commands:
-        for after in command.split('Copy-Item')[1:]:
-            assert re.match(r'[^;|]*;\s*if \((\$\?\) \{ \$output = [^;]*\};|-not \$\?\) \{ Remove-Item )', after), command
-        assert command.count('$output = "$($output)') == command.count('if ($?) { $output = "$($output)'), command
-    assert len(commands) >= 3, len(commands)
+    for command in [_flatten(executor.test) for executor in makers]:
+        assert len(re.findall(r'Copy-Item|Compress-Archive', command)) == 1, command
+        if 'Copy-Item' in command:
+            assert re.search(r'Copy-Item -LiteralPath \S+ -Destination (\S+);\s*if \(\$\? -and \(\(Get-Item -LiteralPath \1 -Force\)\.Length -or -not [^{]*\.Length\)\) \{'
+                             r'.*Rename-Item -LiteralPath \1 .*\} else \{ Remove-Item -LiteralPath \1 -Force -EA silentlycontinue; \};', command), command
+        else:
+            condition = re.search(r'if \(([^{]*(?:\{[^}]*\})[^{]*)\) \{\s*\$end = \'whole\';', command).group(1)
+            for question in ('$end', '-not $failed', '-not $unread', '$_.LinkType', '$packed.Count -eq $files.Count', '$size -eq '):
+                assert question in condition, (question, command)
+            assert re.search(r'\} else \{\s*Remove-Item -LiteralPath \$zip -Force', command) and LOCK_ON_WINDOWS in command, command
+            assert command.count("'whole'") == 1, command
+        names = re.findall(r'''if \(\$\?\) \{ \$output = "\$\(\$output\)[^>]*>([^`]*)`n"; \};''', command)
+        assert len(names) == command.count('$output = "') == (command not in [_flatten(executor.test) for executor in of_clean_up]), command
+        assert all(name in re.findall(r'-NewName "?([^";]*)', command) for name in names), command
+        ends = {'.' + end for end in re.findall(r"\$end = '(\w+)'", command)}
+        assert ends == ({'.whole', '.empty'} if 'Copy-Item' in command else {'.whole', '.part'}), command
+    assert len(makers) >= 4, len(makers)
 
 
 @pytest.mark.parametrize('shell', SHELLS)
@@ -844,8 +1390,7 @@ def _get_content(path):
 async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, run, tmp_path, shell, kind):
     """Every ability that reports a hash or a backup, for each path that a user gives, in which * is any text, or for the files that
     it finds itself. Then the abilities that take what it has reported, also with the name as it is in the folder of the agent.
-    What stands in LEFT_OUT is not reported, and nothing else is reported or changed in its place. A file that was empty stays as it
-    is now, because its backup looks like one that could not be written."""
+    What stands in LEFT_OUT is not reported, and nothing else is reported or changed in its place."""
     path_trait, hash_trait = '%s.sensitive.path' % kind, '%s.sensitive.hash' % kind
     here = [executor for _, executor in executors if executor.platform == PLATFORM and executor.name == 'sh']
     reports = [(executor, config.target) for executor in here for parser in executor.parsers if parser.module in PARSERS
@@ -890,7 +1435,7 @@ async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, 
             pathlib.Path(path, *(['new'] if kind == 'directory' else [])).write_text('other')
             assert await run(shell, takes[hash_trait], {path_trait: way, hash_trait: known}) == way + '\n'
             await run(shell, takes[backup_trait], {path_trait: way, backup_trait: found[backup_trait][path]})
-            assert _get_content(pathlib.Path(path)) == (before or b'other'), way
+            assert _get_content(pathlib.Path(path)) == before, way
 
     for executor, target in reports:
         await run(shell, executor.test, {path_trait: folder / '*'})
@@ -908,10 +1453,7 @@ def _report(link, paths):
                      for target in targets for path in paths)
 
 
-ONLY_FILES = pytest.mark.xfail(strict=True, raises=AssertionError, reason='A directory that a user names without * is reported when it changes, but not put back')
-
-
-@pytest.mark.parametrize('kind, given', [('file', '*'), ('file', None), ('directory', '*'), pytest.param('directory', None, marks=ONLY_FILES)])
+@pytest.mark.parametrize('kind, given', [('file', '*'), ('file', None), ('directory', '*'), ('directory', None)])
 @pytest.mark.parametrize('platform, unreadable', [
     ('linux', None), ('darwin', None), ('windows', None), *(pytest.param(PLATFORM, name, marks=AS_USER) for name in ('first of all', 'very last'))])
 async def test_an_operation_puts_back_what_a_user_names(services, run, tmp_path, platform, unreadable, kind, given):

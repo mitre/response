@@ -11,31 +11,114 @@
       sh: &cmd
         command: |
           url=${0+#{remote.suspicious.url}};
-          if ! test -f hosts_backup; then cp /etc/hosts hosts_backup || rm -f hosts_backup; fi;
+          if ! test -f hosts_backup.whole && ! test -f hosts_backup.empty && ! test -f hosts_backup; then
+            if cp /etc/hosts hosts_copy && { [ -s hosts_copy ] || [ ! -s /etc/hosts ]; }; then
+              end=whole;
+              [ -s hosts_copy ] || end=empty;
+              mv hosts_copy hosts_backup.$end;
+            else
+              rm -f hosts_copy;
+            fi;
+          fi;
           printf '127.0.0.1    %s\n' "$url" >> /etc/hosts;
         cleanup: |
-          backup=hosts_backup;
-          if [ -s "$backup" ]; then
-            mv -f "$backup" /etc/hosts;
-          else
-            printf 'Nothing was changed, because the backup %s is missing or empty.\n' "$backup" >&2;
-            false;
-          fi
+          filepath="/etc/hosts";
+          for backup in hosts_backup.whole hosts_backup.empty hosts_backup; do [ ! -f "$backup" ] || break; done;
+          folder="${filepath%/*}/";
+          beside="$folder.hosts_backup";
+          new="$beside/new";
+          saved=;
+          (
+            drop() { rm -f "$beside/new"; rmdir "$beside" 2>/dev/null; };
+            stop() { [ -z "$saved" ] || rm -f "$saved"; printf 'Nothing was changed, because %s.\n' "$1" >&2; exit 1; };
+            save() {
+              if [ "$saved" ] || [ ! -e "$filepath" ]; then return 0; fi;
+              number=1;
+              while [ -e "hosts_replaced$number" ]; do number=$((number+1)); done;
+              saved="hosts_replaced$number";
+              cp -p "$filepath" "$saved" || { rm -f "$saved"; saved=; return 1; };
+            };
+            case "$backup" in *.empty) [ ! -s "$backup" ];; *) [ -s "$backup" ];; esac || stop "the backup $backup is missing or empty";
+            if [ -L "$filepath" ] || { [ -e "$filepath" ] && [ ! -f "$filepath" ]; }; then stop "$filepath is no file any more"; fi;
+            case "$backup" in
+              *.whole | *.empty) ;;
+              *) save || stop "$filepath cannot be kept, and the backup of an earlier version may be cut short";;
+            esac;
+            if [ -w "$folder" ]; then
+              mkdir -m 700 "$beside" 2>/dev/null || { [ -d "$beside" ] && [ ! -L "$beside" ] && [ -O "$beside" ]; } || stop "$beside cannot be created";
+              rm -f "$new";
+              { [ -e "$filepath" ] && cp -a "$filepath" "$new" && cat "$backup" > "$new"; } 2>/dev/null ||
+                { rm -f "$new"; cp "$backup" "$new"; } || { drop; stop "there is no room for the backup beside $filepath"; };
+            else
+              new=$backup;
+            fi;
+            if [ "$new" != "$backup" ] && mv -f "$new" "$filepath" 2>/dev/null; then
+              :;
+            elif ! save; then
+              drop;
+              stop "$filepath can be neither replaced nor kept";
+            elif ! cat "$new" > "$filepath"; then
+              if [ -e "$filepath" ] && ! { cat "$saved" > "$filepath"; cmp -s "$saved" "$filepath"; } 2>/dev/null; then
+                printf 'Not put back: %s cannot be written whole. What was in it is in %s, the backup in %s.\n' "$filepath" "$saved" "$backup" >&2;
+                exit 1;
+              fi;
+              drop;
+              stop "$filepath cannot be written";
+            fi;
+            drop;
+            case "$backup" in
+              *.whole | *.empty) [ -z "$saved" ] || rm -f "$saved";;
+              *) [ -z "$saved" ] || printf 'What was in %s before is kept in %s.\n' "$filepath" "$saved" >&2;;
+            esac;
+            rm -f "$backup";
+          )
     darwin:
       sh:
         *cmd
     windows:
       psh:
         command: |
-          if (-not (Test-Path -Path .\hosts_backup)) {
-            Copy-Item -Path c:\windows\system32\drivers\etc\hosts -Destination .\hosts_backup;
-            if (-not $?) { Remove-Item .\hosts_backup -Force -EA silentlycontinue; };
+          $hosts = Get-Item -LiteralPath c:\windows\system32\drivers\etc\hosts -Force;
+          if (-not (Test-Path -Path .\hosts_backup.whole, .\hosts_backup.empty, .\hosts_backup | Where-Object { $_ })) {
+            Copy-Item -LiteralPath $hosts.FullName -Destination .\hosts_copy;
+            if ($? -and ((Get-Item -LiteralPath .\hosts_copy -Force).Length -or -not $hosts.Length)) {
+              $end = 'whole';
+              if (-not $hosts.Length) { $end = 'empty'; };
+              Rename-Item -LiteralPath .\hosts_copy -NewName "hosts_backup.$end";
+            } else { Remove-Item -LiteralPath .\hosts_copy -Force -EA silentlycontinue; };
           };
           Add-Content c:\windows\system32\drivers\etc\hosts "127.0.0.1`t#{remote.suspicious.url}";
         cleanup: |
-          $backup = ".\hosts_backup";
-          if (-not (Get-Item -LiteralPath $backup -Force -EA silentlycontinue).Length) {
-            echo "Nothing was changed, because the backup $backup is missing or empty.";
+          $filepath = "c:\windows\system32\drivers\etc\hosts";
+          $backup = @(".\hosts_backup.whole", ".\hosts_backup.empty", ".\hosts_backup") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1;
+          if (-not $backup) { $backup = ".\hosts_backup.whole"; };
+          $new = "$filepath.hosts_backup";
+          $saved = $null;
+          function stop_here($why) {
+            Remove-Item -LiteralPath $new -Force -EA silentlycontinue;
+            if ($saved) { Remove-Item -LiteralPath $saved -Force -EA silentlycontinue; };
+            echo "Nothing was changed, because $why.";
             exit 1;
           };
-          Move-Item -Path $backup -Destination c:\windows\system32\drivers\etc\hosts -Force
+          $file = Get-Item -LiteralPath $backup -Force -EA silentlycontinue;
+          if (-not $file -or ($backup -like '*.empty') -eq ($file.Length -gt 0)) { stop_here "the backup $backup is missing or empty"; };
+          $there = Get-Item -LiteralPath $filepath -Force -EA silentlycontinue;
+          if ($there -and ($there.PSIsContainer -or $there.LinkType -eq 'SymbolicLink')) { stop_here "$filepath is no file any more"; };
+          Copy-Item -LiteralPath $backup -Destination $new -Force -EA silentlycontinue;
+          if (-not $?) { stop_here "the backup cannot be written beside $filepath"; };
+          if ($there -and $backup -notlike '*.whole' -and $backup -notlike '*.empty') {
+            $number = 1;
+            while (Test-Path -LiteralPath ".\hosts_replaced$number") { $number = $number + 1; };
+            $saved = ".\hosts_replaced$number";
+            Copy-Item -LiteralPath $filepath -Destination $saved -Force -EA silentlycontinue;
+            if (-not $?) { stop_here "$filepath cannot be kept, and the backup of an earlier version may be cut short"; };
+          };
+          Copy-Item -LiteralPath $new -Destination $filepath -Force -EA silentlycontinue;
+          if (-not $?) {
+            echo "Not put back: $filepath cannot be written whole. The whole backup is in $new and in $backup.";
+            exit 1;
+          };
+          Remove-Item -LiteralPath $new -Force -EA silentlycontinue;
+          if ($saved) { echo "What was in $filepath before is kept in $saved."; };
+          Remove-Item -LiteralPath $backup -Force -EA silentlycontinue;
+          exit 0;

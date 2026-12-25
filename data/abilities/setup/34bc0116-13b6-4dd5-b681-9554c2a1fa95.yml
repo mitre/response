@@ -15,8 +15,13 @@
           IFS='';
           find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type f ! -path "$(printf '*\n*')" 2>/dev/null | while read -r file; do
             randname=$(head /dev/urandom | tr -dc A-Za-z0-9 | head -c 13);
-            if cp -- "$file" /tmp/sensitive_file_backups/$randname; then
-              printf '%s>%s\n' "$file" "$randname";
+            copy="/tmp/sensitive_file_backups/$randname";
+            if cp -- "$file" $copy && { [ -s $copy ] || [ ! -s "$file" ]; }; then
+              end=whole;
+              [ -s $copy ] || end=empty;
+              mv $copy $copy.$end && printf '%s>%s\n' "$file" "$randname.$end";
+            else
+              rm -f $copy;
             fi;
           done
         parsers:
@@ -34,8 +39,13 @@
           IFS='';
           find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type f ! -path "$(printf '*\n*')" 2>/dev/null | while read -r file; do
             randname=$(head /dev/urandom | LC_ALL=C tr -dc A-Za-z0-9 | head -c 13);
-            if cp -- "$file" /tmp/sensitive_file_backups/$randname; then
-              printf '%s>%s\n' "$file" "$randname";
+            copy="/tmp/sensitive_file_backups/$randname";
+            if cp -- "$file" $copy && { [ -s $copy ] || [ ! -s "$file" ]; }; then
+              end=whole;
+              [ -s $copy ] || end=empty;
+              mv $copy $copy.$end && printf '%s>%s\n' "$file" "$randname.$end";
+            else
+              rm -f $copy;
             fi;
           done
         parsers:
@@ -52,8 +62,14 @@
           $output = '';
           Get-Item #{file.sensitive.path} -EA silentlycontinue | Where-Object { -not ($_ -is [System.IO.DirectoryInfo]) } | foreach-object {
             $randname = -join (( 0x41..0x5A) + ( 0x61..0x7A) | Get-Random -Count 13 | % {[char]$_});
-            Copy-Item $_.FullName -Destination "C:\Users\Public\sensitive_file_backups\$randname";
-            if ($?) { $output = "$($output)$($_.FullName)>$($randname)`n" };
+            $copy = "C:\Users\Public\sensitive_file_backups\$randname";
+            Copy-Item -LiteralPath $_.FullName -Destination $copy;
+            if ($? -and ((Get-Item -LiteralPath $copy -Force).Length -or -not $_.Length)) {
+              $end = 'whole';
+              if (-not (Get-Item -LiteralPath $copy -Force).Length) { $end = 'empty'; };
+              Rename-Item -LiteralPath $copy -NewName "$randname.$end";
+              if ($?) { $output = "$($output)$($_.FullName)>$randname.$end`n"; };
+            } else { Remove-Item -LiteralPath $copy -Force -EA silentlycontinue; };
           };
           $output;
         parsers:

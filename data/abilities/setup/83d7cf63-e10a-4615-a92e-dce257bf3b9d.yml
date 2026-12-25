@@ -18,8 +18,14 @@
               New-Item -Path $file -ItemType File | Out-Null;
             };
             $randname = -join (( 0x41..0x5A) + ( 0x61..0x7A) | Get-Random -Count 13 | % {[char]$_});
-            Copy-Item $file -Destination "C:\Users\Public\sensitive_file_backups\$randname";
-            if ($?) { $output = "$($output)$($file)>$($randname)`n" };
+            $copy = "C:\Users\Public\sensitive_file_backups\$randname";
+            Copy-Item -LiteralPath $file -Destination $copy;
+            if ($? -and ((Get-Item -LiteralPath $copy -Force).Length -or -not (Get-Item -LiteralPath $file -Force).Length)) {
+              $end = 'whole';
+              if (-not (Get-Item -LiteralPath $copy -Force).Length) { $end = 'empty'; };
+              Rename-Item -LiteralPath $copy -NewName "$randname.$end";
+              if ($?) { $output = "$($output)$($file)>$randname.$end`n"; };
+            } else { Remove-Item -LiteralPath $copy -Force -EA silentlycontinue; };
           };
           $output
         parsers:

@@ -14,12 +14,24 @@
           path=${0+#{directory.sensitive.path}};
           IFS='';
           find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d ! -path "$(printf '*\n*')" 2>/dev/null | while read -r directory; do
+            if [ -e "$directory/.sensitive_directory_restore" ]; then
+              printf 'No backup of %s, because a restore works in it, or was broken off there.\n' "$directory" >&2;
+              continue;
+            fi;
             if [ -z "$(ls -A -- "$directory")" ]; then
               touch -- "$directory/.bak";
             fi;
             randname=$(head /dev/urandom | tr -dc A-Za-z0-9 | head -c 13);
-            (cd -P -- "$directory" && tar -czf /tmp/sensitive_file_backups/$randname.tar.gz .);
-            printf '%s>%s\n' "$directory" "$randname.tar.gz";
+            copy="/tmp/sensitive_file_backups/$randname";
+            end=part;
+            if (cd -P -- "$directory" && tar -czf $copy .) && find "$directory/." > /dev/null && [ "$(find "$directory/." | wc -l)" = "$(tar -tzf $copy | wc -l)" ]; then
+              end=whole;
+            fi;
+            if tar -tzf $copy > /dev/null; then
+              mv $copy $copy.$end.tar.gz && printf '%s>%s\n' "$directory" "$randname.$end.tar.gz";
+            else
+              rm -f $copy;
+            fi;
           done
         parsers:
           plugins.response.app.parsers.key_value:
@@ -40,12 +52,24 @@
           path=${0+#{directory.sensitive.path}};
           IFS='';
           find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d ! -path "$(printf '*\n*')" 2>/dev/null | while read -r directory; do
+            if [ -e "$directory/.sensitive_directory_restore" ]; then
+              printf 'No backup of %s, because a restore works in it, or was broken off there.\n' "$directory" >&2;
+              continue;
+            fi;
             if [ -z "$(ls -A -- "$directory")" ]; then
               touch -- "$directory/.bak";
             fi;
             randname=$(head /dev/urandom | LC_ALL=C tr -dc A-Za-z0-9 | head -c 13);
-            (cd -P -- "$directory" && tar -czf /tmp/sensitive_file_backups/$randname.tar.gz .);
-            printf '%s>%s\n' "$directory" "$randname.tar.gz";
+            copy="/tmp/sensitive_file_backups/$randname";
+            end=part;
+            if (cd -P -- "$directory" && find . -print0 | tar --null -n -T - -czf $copy) && find "$directory/." > /dev/null && [ "$(find "$directory/." | wc -l)" = "$(tar -tzf $copy | wc -l)" ]; then
+              end=whole;
+            fi;
+            if tar -tzf $copy > /dev/null; then
+              mv $copy $copy.$end.tar.gz && printf '%s>%s\n' "$directory" "$randname.$end.tar.gz";
+            else
+              rm -f $copy;
+            fi;
           done
         parsers:
           plugins.response.app.parsers.key_value:
@@ -63,14 +87,54 @@
       psh:
         command: |
           New-Item -ItemType Directory -Force -Path C:\Users\Public\sensitive_file_backups | Out-Null;
+          Add-Type -AssemblyName System.IO.Compression.FileSystem;
+          $links = @('SymbolicLink', 'Junction');
           $output = '';
           Get-Item #{directory.sensitive.path} -EA silentlycontinue | Where-Object { $_ -is [System.IO.DirectoryInfo] } | foreach-object {
-            if ((Get-ChildItem $_.FullName -Force | Measure-Object).count -eq 0) {
-              echo '' > $($_.FullName + "\.bak");
+            $directory = $_.FullName;
+            if (Test-Path -LiteralPath "$directory\.sdr") {
+              Write-Error "No backup of $directory, because a restore works in it, or was broken off there.";
+              return;
+            };
+            if ((Get-ChildItem -LiteralPath $directory -Force | Measure-Object).count -eq 0) {
+              echo '' > $($directory + "\.bak");
             };
             $randname = -join (( 0x41..0x5A) + ( 0x61..0x7A) | Get-Random -Count 13 | % {[char]$_});
-            Compress-Archive -Force -Path $($_.FullName + "\*") -DestinationPath $("C:\Users\Public\sensitive_file_backups\" + $randname + ".zip");
-            $output = "$($output)$($_.FullName)>$($randname).zip`n";
+            $zip = "C:\Users\Public\sensitive_file_backups\$randname.zip";
+            $failed = $null;
+            $unread = $null;
+            $visible = @(Get-ChildItem -LiteralPath $directory -ErrorVariable +unread);
+            $inside = $visible + @($visible | Where-Object { $_.PSIsContainer } | foreach-object {
+              Get-ChildItem -LiteralPath $_.FullName -Recurse -Force -ErrorVariable +unread;
+            });
+            $files = @($inside | Where-Object { -not $_.PSIsContainer });
+            try {
+              Compress-Archive -LiteralPath $visible.FullName -DestinationPath $zip -ErrorVariable failed;
+            } catch {
+              $failed = $_;
+              Write-Error $_;
+            };
+            $end = '';
+            try {
+              $archive = [System.IO.Compression.ZipFile]::OpenRead($zip);
+              $packed = @($archive.Entries | Where-Object { $_.Name });
+              $size = ($packed | Measure-Object -Property Length -Sum).Sum;
+              $archive.Dispose();
+              $end = 'part';
+            } catch {
+              $end = '';
+            };
+            if ($end -and -not $failed -and -not $unread -and -not ($inside | Where-Object { $links -contains $_.LinkType }) -and
+                $packed.Count -eq $files.Count -and $size -eq ($files | Measure-Object -Property Length -Sum).Sum) {
+              $end = 'whole';
+            };
+            if ($end) {
+              $name = "$randname$((Get-FileHash -LiteralPath $zip).Hash).$end.zip";
+              Rename-Item -LiteralPath $zip -NewName $name;
+              if ($?) { $output = "$($output)$directory>$name`n"; };
+            } else {
+              Remove-Item -LiteralPath $zip -Force -EA silentlycontinue;
+            };
           };
           $output;
         parsers:

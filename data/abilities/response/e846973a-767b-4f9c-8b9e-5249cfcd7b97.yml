@@ -10,27 +10,125 @@
     linux:
       sh: &cmd
         command: |
-          backup=${0+#{file.backup.name}};
-          backup="/tmp/sensitive_file_backups/$backup";
+          name=${0+#{file.backup.name}};
           filepath=${0+#{file.sensitive.path}};
-          if [ -s "$backup" ]; then
-            cp -f -- "$backup" "$filepath";
-          else
-            printf 'Nothing was changed, because the backup %s is missing or empty.\n' "$backup" >&2;
-            false;
-          fi
+          backups="/tmp/sensitive_file_backups";
+          kept="/tmp/sensitive_files_not_put_back";
+          backup="$backups/$name";
+          case "$filepath" in /*) ;; *) filepath="./$filepath";; esac;
+          folder="${filepath%/*}/";
+          beside="$folder.$name";
+          new="$beside/new";
+          saved=;
+          (
+            drop() { rm -f "$beside/new"; rmdir "$beside" 2>/dev/null; };
+            stop() { [ -z "$saved" ] || rm -f "$saved"; printf 'Nothing was changed, because %s.\n' "$1" >&2; exit 1; };
+            own() { [ -d "$kept" ] && [ ! -L "$kept" ] && [ -O "$kept" ]; };
+            is_good() { case "$name" in *.empty) [ -f "$1" ] && [ ! -s "$1" ];; *) [ -s "$1" ];; esac; };
+            save() {
+              if [ "$saved" ] || [ ! -e "$filepath" ]; then return 0; fi;
+              own || return 1;
+              number=1;
+              while [ -e "$kept/$name.replaced$number" ]; do number=$((number+1)); done;
+              saved="$kept/$name.replaced$number";
+              cp -p "$filepath" "$saved" || { rm -f "$saved"; saved=; return 1; };
+            };
+            is_good "$backup" || ! own || ! is_good "$kept/$name" || backup="$kept/$name";
+            case "$name" in *.empty) wrong="no longer empty";; *) wrong=empty;; esac;
+            is_good "$backup" || stop "the backup $backup is missing or $wrong";
+            if [ "$backup" != "$kept/$name" ] && { { own || mkdir -m 700 "$kept"; } && own && mv -f "$backup" "$kept/$name"; } 2>/dev/null; then backup="$kept/$name"; fi;
+            where="(the backup is in $backup)";
+            if [ -L "$filepath" ] || { [ -e "$filepath" ] && [ ! -f "$filepath" ]; }; then stop "$filepath is no file any more $where"; fi;
+            case "$name" in
+              *.whole | *.empty) ;;
+              *) save || stop "$filepath cannot be kept, and the backup of an earlier version may be cut short $where";;
+            esac;
+            if [ -w "$folder" ]; then
+              mkdir -m 700 "$beside" 2>/dev/null || { [ -d "$beside" ] && [ ! -L "$beside" ] && [ -O "$beside" ]; } || stop "$beside cannot be created $where";
+              rm -f "$new";
+              { [ -e "$filepath" ] && cp -a "$filepath" "$new" && cat "$backup" > "$new"; } 2>/dev/null ||
+                { rm -f "$new"; cp "$backup" "$new"; } || { drop; stop "there is no room for the backup beside $filepath $where"; };
+            else
+              new=$backup;
+            fi;
+            if [ "$new" != "$backup" ] && mv -f "$new" "$filepath" 2>/dev/null; then
+              :;
+            elif ! save; then
+              drop;
+              stop "$filepath can be neither replaced nor kept $where";
+            elif ! cat "$new" > "$filepath"; then
+              if [ -e "$filepath" ] && ! { cat "$saved" > "$filepath"; cmp -s "$saved" "$filepath"; } 2>/dev/null; then
+                printf 'Not put back: %s cannot be written whole. What was in it is in %s, the backup in %s.\n' "$filepath" "$saved" "$backup" >&2;
+                exit 1;
+              fi;
+              drop;
+              stop "$filepath cannot be written $where";
+            fi;
+            drop;
+            case "$name" in
+              *.whole | *.empty) [ -z "$saved" ] || rm -f "$saved";;
+              *) [ -z "$saved" ] || printf 'What was in %s before is kept in %s.\n' "$filepath" "$saved" >&2;;
+            esac;
+            if [ "$backup" = "$kept/$name" ]; then mv -f "$backup" "$backups/$name" 2>/dev/null || rm -f "$backup"; rmdir "$kept" 2>/dev/null; fi;
+            :;
+          )
     darwin:
       sh:
         *cmd
     windows:
       psh:
         command: |
-          $backup = "C:\Users\Public\sensitive_file_backups\#{file.backup.name}";
-          if (-not (Get-Item -LiteralPath $backup -Force -EA silentlycontinue).Length) {
-            echo "Nothing was changed, because the backup $backup is missing or empty.";
+          $name = "#{file.backup.name}";
+          $filepath = "#{file.sensitive.path}";
+          $backups = "C:\Users\Public\sensitive_file_backups";
+          $kept = "C:\Users\Public\sensitive_files_not_put_back";
+          $backup = "$backups\$name";
+          $new = "$filepath.$name";
+          $saved = $null;
+          function stop_here($why) {
+            Remove-Item -LiteralPath $new -Force -EA silentlycontinue;
+            if ($saved) { Remove-Item -LiteralPath $saved -Force -EA silentlycontinue; };
+            echo "Nothing was changed, because $why.";
             exit 1;
           };
-          Copy-Item $backup -Destination "#{file.sensitive.path}" -Force
+          function is_good($path) {
+            $file = Get-Item -LiteralPath $path -Force -EA silentlycontinue;
+            return ($file -and (($name -like '*.empty') -ne ($file.Length -gt 0)));
+          };
+          if (-not (is_good $backup) -and (is_good "$kept\$name")) { $backup = "$kept\$name"; };
+          $wrong = 'empty';
+          if ($name -like '*.empty') { $wrong = 'no longer empty'; };
+          if (-not (is_good $backup)) { stop_here "the backup $backup is missing or $wrong"; };
+          if ($backup -ne "$kept\$name") {
+            New-Item -ItemType Directory -Force -Path $kept | Out-Null;
+            Move-Item -LiteralPath $backup -Destination "$kept\$name" -Force -EA silentlycontinue;
+            if ($?) { $backup = "$kept\$name"; };
+          };
+          $where = "(the backup is in $backup)";
+          $there = Get-Item -LiteralPath $filepath -Force -EA silentlycontinue;
+          if ($there -and ($there.PSIsContainer -or $there.LinkType -eq 'SymbolicLink')) { stop_here "$filepath is no file any more $where"; };
+          Copy-Item -LiteralPath $backup -Destination $new -Force -EA silentlycontinue;
+          if (-not $?) { stop_here "the backup cannot be written beside $filepath $where"; };
+          if ($there -and $name -notlike '*.whole' -and $name -notlike '*.empty') {
+            $number = 1;
+            while (Test-Path -LiteralPath "$kept\$name.replaced$number") { $number = $number + 1; };
+            $saved = "$kept\$name.replaced$number";
+            Copy-Item -LiteralPath $filepath -Destination $saved -Force -EA silentlycontinue;
+            if (-not $?) { stop_here "$filepath cannot be kept, and the backup of an earlier version may be cut short $where"; };
+          };
+          Copy-Item -LiteralPath $new -Destination $filepath -Force -EA silentlycontinue;
+          if (-not $?) {
+            echo "Not put back: $filepath cannot be written whole. The whole backup is in $new and in $backup.";
+            exit 1;
+          };
+          Remove-Item -LiteralPath $new -Force -EA silentlycontinue;
+          if ($saved) { echo "What was in $filepath before is kept in $saved."; };
+          if ($backup -eq "$kept\$name") {
+            Move-Item -LiteralPath $backup -Destination "$backups\$name" -EA silentlycontinue -Force;
+            if (-not $?) { Remove-Item -LiteralPath $backup -Force -EA silentlycontinue; };
+            if (-not (Get-ChildItem -LiteralPath $kept -Force -EA silentlycontinue)) { Remove-Item -LiteralPath $kept -Force -EA silentlycontinue; };
+          };
+          exit 0;
   requirements:
     - plugins.response.app.requirements.has_property:
         - source: file.sensitive.path
