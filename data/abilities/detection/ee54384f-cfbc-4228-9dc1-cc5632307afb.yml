@@ -10,6 +10,7 @@
   platforms:
     linux:
       sh:
+        # core reads a report as UTF-8, so that awk leaves out a job that is something else
         command: |
           export LC_ALL=C;
           set -f;
@@ -19,7 +20,11 @@
             done);
           done;
           cat /tmp/cron_jobs | sort > /tmp/new_cronjobs_list.txt;
-          comm -13 /tmp/known_cron_jobs_list.txt /tmp/new_cronjobs_list.txt;
+          comm -13 /tmp/known_cron_jobs_list.txt /tmp/new_cronjobs_list.txt | awk '
+            BEGIN { next_byte = "[\200-\277]"; two = next_byte next_byte; text = "^([\001-\177]|[\302-\337]" next_byte "|[\340-\357]" two "|[\360-\364]" two next_byte ")*$" }
+            $0 ~ text && !/\340[\200-\237]|\355[\240-\277]|\360[\200-\217]|\364[\220-\277]/ { print; next }
+            { left_out++ }
+            END { if (left_out) print left_out " cron jobs left out, because they are not UTF-8" > "/dev/stderr" }';
           rm -f /tmp/cron_jobs;
           rm -f /tmp/new_cronjobs_list.txt;
         parsers:
@@ -38,7 +43,11 @@
             done);
           done;
           cat /tmp/cron_jobs | sort > /tmp/new_cronjobs_list.txt;
-          comm -13 /tmp/known_cron_jobs_list.txt /tmp/new_cronjobs_list.txt;
+          comm -13 /tmp/known_cron_jobs_list.txt /tmp/new_cronjobs_list.txt | awk '
+            BEGIN { next_byte = "[\200-\277]"; two = next_byte next_byte; text = "^([\001-\177]|[\302-\337]" next_byte "|[\340-\357]" two "|[\360-\364]" two next_byte ")*$" }
+            $0 ~ text && !/\340[\200-\237]|\355[\240-\277]|\360[\200-\217]|\364[\220-\277]/ { print; next }
+            { left_out++ }
+            END { if (left_out) print left_out " cron jobs left out, because they are not UTF-8" > "/dev/stderr" }';
           rm -f /tmp/cron_jobs;
           rm -f /tmp/new_cronjobs_list.txt;
         parsers:

@@ -407,6 +407,8 @@ async def test_the_log_says_that_a_parser_left_something_out(executors, caplog):
     assert 'forty-two!' not in caplog.text
 
 
+AGENT, ERRORS = 'agent', 'agent/errors'  # in the folder of a test: what the agent has itself, and there the errors of its last command
+LANGUAGES = ['C', 'C.UTF-8']  # of the agent, which often has the first if the system has started it
 # What the commands below ask for the users and their jobs: there is one user, whose crontab is a file of the test. rm only takes
 # files of the test, so that a wrong command does no harm.
 SYSTEM = '''#!/bin/sh
@@ -422,18 +424,20 @@ esac
 
 @pytest.fixture
 def run(tmp_path):
-    """Run a command in a real shell with the real programs of this machine, and return its output."""
-    programs, work = tmp_path / 'programs', tmp_path / 'work'
-    programs.mkdir()
+    """Run a command in a real shell with the real programs of this machine, and return its output. Its errors are in a file."""
+    programs, work = tmp_path / AGENT / 'programs', tmp_path / 'work'
+    programs.mkdir(parents=True)
     work.mkdir()
     for name in ('getent', 'dscl', 'crontab', 'rm'):
         (programs / name).write_text(SYSTEM)
         (programs / name).chmod(0o755)
-    env = dict(LANG='en_US.UTF-8', HOME=str(tmp_path), FOLDER=str(tmp_path), CRONTAB=str(tmp_path / 'crontab'), PATH=os.pathsep.join([str(programs), os.environ['PATH']]))
+    env = dict(HOME=str(tmp_path / AGENT), OLDPWD=str(tmp_path), FOLDER=str(tmp_path), CRONTAB=str(tmp_path / 'crontab'), PATH=os.pathsep.join([str(programs), os.environ['PATH']]))
 
-    async def _run_command(shell, command, values=()):
+    async def _run_command(shell, command, values=(), language=LANGUAGES[-1]):
         built = await _build(_move(command, tmp_path), dict(values), 'sh')
-        return subprocess.run([shutil.which(shell), '-c', built], cwd=work, env=env, capture_output=True, timeout=60).stdout.decode()
+        result = subprocess.run([shutil.which(shell), '-c', built], cwd=work, env=dict(env, LANG=language), capture_output=True, timeout=60)
+        (tmp_path / ERRORS).write_bytes(result.stderr)
+        return result.stdout.decode()
     return _run_command
 
 
@@ -445,7 +449,7 @@ BESIDE = [other for space in WHITE_SPACE for other in (chr(ord(space) - 1), chr(
 @pytest.mark.parametrize('shell', SHELLS)
 async def test_a_new_cron_job_is_found_and_removed_whatever_its_text(executors, run, tmp_path, shell, platform):
     """From the crontab through the search, its parser and the command that removes a job. Every job that was there before stays as
-    it is, also one that is a new job with one character more, and so does every comment."""
+    it is, also one that is a new job with one character more, and so does every comment and a job that is not UTF-8."""
     know, find, remove = (next(executor for ability_id, executor in executors if ability_id == wanted and executor.platform == platform)
                           for wanted in (KNOW_CRON_JOBS, FIND_CRON_JOBS, REMOVE_CRON_JOB))
     new = ['* * * * * a%sb' % character for character in string.punctuation] + \
@@ -460,15 +464,47 @@ async def test_a_new_cron_job_is_found_and_removed_whatever_its_text(executors, 
     earlier_list.write_text('\n')  # some of the known jobs stand there in another form
     assert not (await run(shell, find.test)).strip(), 'The search must not compare with the list of an earlier version'
     await run(shell, know.test)
-    old[1:1] = ['# 0 3 * * * a comment', ' \t# 0 3 * * * a comment']
-    crontab.write_bytes('\n'.join(old[:9] + new + old[9:] + ['']).encode())
+    old[1:1] = ['# 0 3 * * * a comment', ' \t# 0 3 * * * a comment', '* * * * * caf\udce9']  # the last is the byte E9
+    crontab.write_bytes('\n'.join(old[:9] + new + old[9:] + ['']).encode(errors='surrogateescape'))
     link = await _parse(find, None, await run(shell, find.test))
     found = [(relationship.source.value, relationship.target.value) for relationship in link.relationships]
     assert sorted(found) == sorted(('someone', job.strip()) for job in new)
     for user, job in found:
         await run(shell, remove.test, {'host.user.name': user, 'host.new.cronjob': job})
-    assert crontab.read_bytes().decode().split('\n') == old + ['']
+    assert crontab.read_bytes().decode(errors='surrogateescape').split('\n') == old + ['']
     assert len(WHITE_SPACE) >= 28 and len(BESIDE) >= 20
+
+
+def _get_jobs_of_bytes():
+    """Each first byte that is no ASCII, by itself and with up to three others after it: the first of them with the values between
+    which it can make a character or not."""
+    rests = [bytes([second]) + b'\x80' * more for second in (0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf) for more in range(3)]
+    return [b'* * * * * a%sb' % (bytes([first]) + rest) for first in range(0x80, 0x100) for rest in (b'', *rests)]
+
+
+def _is_utf_8(job):
+    try:
+        return bool(job.decode())
+    except UnicodeDecodeError:
+        return False
+
+
+@pytest.mark.parametrize('language', LANGUAGES)
+@pytest.mark.parametrize('platform', ['linux', 'darwin'])
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_the_search_reports_every_new_cron_job_that_is_utf_8(executors, run, tmp_path, shell, platform, language):
+    """Core reads a report as UTF-8. The search leaves out a job that is something else, and says how many."""
+    know, find = (next(executor for ability_id, executor in executors if ability_id == wanted and executor.platform == platform)
+                  for wanted in (KNOW_CRON_JOBS, FIND_CRON_JOBS))
+    jobs, crontab = _get_jobs_of_bytes(), tmp_path / 'crontab'
+    crontab.write_bytes(b'* * * * * known\n* * * * * known \xff\n')
+    await run(shell, know.test, language=language)
+    crontab.write_bytes(crontab.read_bytes() + b'\n'.join(jobs + [b'']))
+    link = await _parse(find, None, await run(shell, find.test, language=language))
+    expected = [job.decode() for job in jobs if _is_utf_8(job)]
+    assert sorted(relationship.target.value for relationship in link.relationships) == sorted(expected)
+    assert (tmp_path / ERRORS).read_text().startswith('%d ' % (len(jobs) - len(expected)))
+    assert len(expected) >= 100 and len(jobs) - len(expected) >= 1000
 
 
 # What a name can have in it. A report has one line for each name and > after it, and TEXT says which quotes no name has.
