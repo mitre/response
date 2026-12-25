@@ -543,20 +543,24 @@ def _get_files(folder):
 
 @pytest.mark.parametrize('shell', SHELLS)
 async def test_a_command_changes_nothing_when_what_a_value_names_is_not_there(places, run, tmp_path, shell):
-    """Each command for sh with a path or a user from a report. No user has a crontab, and the path goes through a file, so that nobody
-    can make it."""
+    """Each command for sh with a path or a user from a report. Once with a path that goes through a file, so that nobody can go there,
+    also when mkdir says that it is there. Once with a path that is there, when nothing else is, for example the backup. No user has a
+    crontab."""
+    _write_program(tmp_path / AGENT / 'programs' / 'mkdir', '#!/bin/sh\n')
     backups = pathlib.Path(_move(' /tmp/sensitive_file_backups/', tmp_path).strip())
     (tmp_path / 'work' / 'file').write_text('')
+    (tmp_path / 'work' / 'directory').mkdir()
+    (tmp_path / 'work' / 'directory' / 'inside').write_text('')
     (tmp_path / AGENT / 'saved').write_text('')
     subprocess.run(['tar', '-czf', str(backups / 'value'), 'saved'], cwd=tmp_path / AGENT, check=True)
-    commands = {}
-    for place in places:
-        if place.name == 'sh' and (place.trait.endswith('.path') or place.trait == 'host.user.name'):
-            commands.setdefault(place.command, {}).update({trait: 'file/value' if trait.endswith('.path') else 'value' for trait in _traits(place.command)})
-    for command, values in commands.items():
-        before = _get_files(tmp_path)
-        await run(shell, command, values)
-        assert _get_files(tmp_path) == before, command
+    commands = {place.command for place in places if place.name == 'sh' and (place.trait.endswith('.path') or place.trait == 'host.user.name')}
+    for command in commands:
+        traits = set(_traits(command))
+        for values in ({trait: 'file/value' if trait.endswith('.path') else 'value' for trait in traits},
+                       {trait: trait.split('.')[0] if trait.endswith('.path') else 'gone' for trait in traits}):
+            before = _get_files(tmp_path)
+            await run(shell, command, values)
+            assert _get_files(tmp_path) == before, (command, values)
     assert len(commands) >= 7, len(commands)
 
 
