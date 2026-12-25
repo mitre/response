@@ -306,17 +306,28 @@ async def test_a_command_for_sh_does_the_same_with_every_value(places, tmp_path,
 CONSTANT = r"""\s+(?:'[^'\\]*'|"[^"\\$`#]*"|(?!-)[\w./:=*-]+)"""
 
 
+def _get_commands_for_sh(executors):
+    """Also for the clean-up, and also with what only a user gives."""
+    return [command for _, executor in executors if executor.name == 'sh' for command in (executor.test, *executor.cleanup)]
+
+
 async def test_no_command_for_sh_gives_echo_more_than_a_constant(executors):
     """Some shells read a backslash in what echo prints, others do not, and an option is not printed. printf '%s\\n' prints every
     text as it is."""
-    commands = [command for _, executor in executors if executor.name == 'sh' for command in (executor.test, *executor.cleanup)]
+    commands = _get_commands_for_sh(executors)
     assert not [command for command in commands if re.search(r'\becho\b(?!(?:%s)*\s*(?:$|[;|&)>]))' % CONSTANT, command)], HOW
     assert len(commands) >= 40, len(commands)
 
 
+async def test_every_cd_in_a_command_for_sh_has_the_option_p(executors):
+    changes = [change for command in _get_commands_for_sh(executors) for change in re.findall(r'(?<![\w$./-])cd(?![\w./=-])\s*\S*', command)]
+    assert not [change for change in changes if not re.fullmatch(r'cd\s+-P', change)], HOW
+    assert len(changes) >= 8, len(changes)
+
+
 async def test_every_command_finds_what_a_user_names_in_the_same_way(executors):
     """Also for the clean-up. Whether this one way is right is a question for test_what_is_watched_is_found_when_it_changes_and_put_back."""
-    commands = [command for _, executor in executors if executor.name == 'sh' for command in (executor.test, *executor.cleanup)]
+    commands = _get_commands_for_sh(executors)
     searches = [search for command in commands for search in re.findall(r'\bfind \$\(.*', command)]
     assert len({re.sub('-type [df]', '', search[:search.rindex('while')]) for search in searches}) == 1, HOW
     assert len(searches) >= 12, len(searches)
