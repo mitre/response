@@ -510,6 +510,29 @@ async def test_the_search_reports_every_new_cron_job_that_is_utf_8(executors, ru
     assert len(expected) >= 100 and len(jobs) - len(expected) >= 1000
 
 
+def _get_files(folder):
+    return {path: path.is_file() and path.read_bytes() for path in folder.rglob('*') if path.relative_to(folder).parts[0] != AGENT}
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_command_changes_nothing_when_what_a_value_names_is_not_there(places, run, tmp_path, shell):
+    """Each command for sh with a path or a user from a report. No user has a crontab, and the path goes through a file, so that nobody
+    can make it."""
+    backups = pathlib.Path(_move(' /tmp/sensitive_file_backups/', tmp_path).strip())
+    (tmp_path / 'work' / 'file').write_text('')
+    (tmp_path / AGENT / 'saved').write_text('')
+    subprocess.run(['tar', '-czf', str(backups / 'value'), 'saved'], cwd=tmp_path / AGENT, check=True)
+    commands = {}
+    for place in places:
+        if place.name == 'sh' and (place.trait.endswith('.path') or place.trait == 'host.user.name'):
+            commands.setdefault(place.command, {}).update({trait: 'file/value' if trait.endswith('.path') else 'value' for trait in _traits(place.command)})
+    for command, values in commands.items():
+        before = _get_files(tmp_path)
+        await run(shell, command, values)
+        assert _get_files(tmp_path) == before, command
+    assert len(commands) >= 7, len(commands)
+
+
 # What a name can have in it. A report has one line for each name and > after it, and TEXT says which quotes no name has.
 NAMES = ['two words', 'two  words', 'a\\tb', 'a\\nb', 'a\\101b', 'a\\b', 'ab', 'a*b', 'a?b', 'a[1]b', 'a1b', '-n', '-',
          ''.join('%sn' % character for character in ODD if character not in '/>\n' and TEXT.fullmatch(character))]
