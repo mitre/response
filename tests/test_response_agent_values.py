@@ -37,7 +37,7 @@ from app.service.rest_svc import RestService
 from app.utility.base_planning_svc import BasePlanningService
 from app.utility.base_service import BaseService
 from app.utility.base_world import BaseWorld
-from plugins.response.app.agent_values import FORMS, HASH_OR_BACKUP, PROCESS_GUID, TEXT, WHOLE_NUMBER, get_traits_from_user, has_form
+from plugins.response.app.agent_values import FORMS, HASH_OR_BACKUP, LINE, PROCESS_GUID, TEXT, WHOLE_NUMBER, get_traits_from_user, has_form
 from plugins.response.app.requirements.base_requirement import BaseRequirement
 from plugins.response.app.response_svc import ResponseService
 
@@ -175,7 +175,7 @@ async def test_each_value_stays_at_its_place(places):
         before = _read(place.command, place.name)
         starts = [match.start() for match in VARIABLE.finditer(place.command) if _traits(match.group()) == [place.trait]]
         expected = [(before[at][0], _get_word(place.command, before[at][1])) for at in starts] + [before[-1][0]]
-        if FORMS.get(place.trait, TEXT) is TEXT and {before[at][0][-1] for at in starts} != {'"'}:
+        if FORMS.get(place.trait, TEXT) in (TEXT, LINE) and {before[at][0][-1] for at in starts} != {'"'}:
             wrong.add((place.ability_id, place.name, place.trait, 'not in double quotes'))
         for character in ODD:
             if has_form(place.trait, '4%s2' % character):
@@ -186,13 +186,13 @@ async def test_each_value_stays_at_its_place(places):
                 if [(opened, _get_word(built, start)) for opened, start in found] + [after[-1][0]] != expected:
                     wrong.add((place.ability_id, place.name, place.trait, character))
     assert not wrong, HOW
-    assert checked >= 380, checked
+    assert checked >= 360, checked
 
 
 async def test_a_powershell_command_only_uses_what_takes_a_text_as_it_is(places):
     """Each command that a reported text stands in. It also calls no method, because the test does not know what that does."""
     used = set()
-    for command in {place.command for place in places if place.name in ('psh', 'pwsh') and FORMS.get(place.trait, TEXT) is TEXT}:
+    for command in {place.command for place in places if place.name in ('psh', 'pwsh') and FORMS.get(place.trait, TEXT) in (TEXT, LINE)}:
         words = {_get_word(command, start) for _, start in _read(command, 'psh')}
         assert not {word for word in words if re.match(r'[A-Za-z%?&.]', word)} - TAKES_TEXT, NEW_PROGRAM % command
         assert not re.search(r'(::|\.)\w+\(', command), command
@@ -344,7 +344,7 @@ async def test_the_forms_are_those_of_values_in_commands(places):
 
 
 def test_a_number_or_an_id_has_no_other_character():
-    for trait, others in [(trait, {WHOLE_NUMBER: '', PROCESS_GUID: '+/-_=', HASH_OR_BACKUP: ''}[form]) for trait, form in FORMS.items() if form is not TEXT]:
+    for trait, others in [(trait, {WHOLE_NUMBER: '', PROCESS_GUID: '+/-_=', HASH_OR_BACKUP: ''}[form]) for trait, form in FORMS.items() if form not in (TEXT, LINE)]:
         assert has_form(trait, '42') and has_form(trait, 42)
         for value in ('', None, 4.2, [42], '\u0664\u0662', '4' * 1000):
             assert not has_form(trait, value), (trait, value)
@@ -479,7 +479,8 @@ BESIDE = [other for space in WHITE_SPACE for other in (chr(ord(space) - 1), chr(
 @pytest.mark.parametrize('shell', SHELLS)
 async def test_a_new_cron_job_is_found_and_removed_whatever_its_text(executors, run, tmp_path, shell, platform):
     """From the crontab through the search, its parser and the command that removes a job. Every job that was there before stays as
-    it is, also one that is a new job with one character more, and so does every comment and a job that is not UTF-8."""
+    it is, also one that is a new job with one character more, and so does every comment and a job that is not UTF-8 or has a carriage
+    return in it."""
     know, find, remove = (next(executor for ability_id, executor in executors if ability_id == wanted and executor.platform == platform)
                           for wanted in (KNOW_CRON_JOBS, FIND_CRON_JOBS, REMOVE_CRON_JOB))
     new = ['* * * * * a%sb' % character for character in string.punctuation] + \
@@ -487,14 +488,14 @@ async def test_a_new_cron_job_is_found_and_removed_whatever_its_text(executors, 
           ['* * * * * %s' % ''.join('\\%s' % letter for letter in string.ascii_letters), '* * * * * "a" \'b\' $c', '0 5 * * 1 x$',
            '@daily [ -x a ] && (b; c) | d > /dev/null 2>&1', '* * * * * a', '* * * * *  a', '* * * * * a > b > c', '0 1 * * * twice', '0 1 * * * twice'] + \
           ['%s0 %d * * * a%s' % (space, number, space * 2) for number, space in enumerate(WHITE_SPACE)]
-    old = ['\t0 2 * * * stays \r'] + [job.strip() + more for number, job in enumerate(new) for more in ('x', BESIDE[number % len(BESIDE)])]
+    old = ['\t0 2 * * * stays \r', '0 4 * * * inside'] + [job.strip() + more for number, job in enumerate(new) for more in ('x', BESIDE[number % len(BESIDE)])]
     crontab = tmp_path / 'crontab'
     crontab.write_bytes('\n'.join(old + ['']).encode())
     earlier_list = pathlib.Path(_move(' ' + EARLIER_LIST, tmp_path).strip())
     earlier_list.write_text('\n')  # some of the known jobs stand there in another form
     assert not (await run(shell, find.test)).strip(), 'The search must not compare with the list of an earlier version'
     await run(shell, know.test)
-    old[1:1] = ['# 0 3 * * * a comment', ' \t# 0 3 * * * a comment', '* * * * * caf\udce9']  # the last is the byte E9
+    old[1:1] = ['# 0 3 * * * a comment', ' \t# 0 3 * * * a comment', '* * * * * caf\udce9', '0 4 * * * in\rside']  # the third has the byte E9
     crontab.write_bytes('\n'.join(old[:9] + new + old[9:] + ['']).encode(errors='surrogateescape'))
     link = await _parse(find, None, await run(shell, find.test))
     found = [(relationship.source.value, relationship.target.value) for relationship in link.relationships]
@@ -585,8 +586,8 @@ async def test_a_search_has_no_hash_or_backup_of_something_else(executors, run, 
 # What a name can have in it. A report has one line for each name and > after it, and TEXT says which quotes no name has.
 NAMES = ['two words', 'two  words', 'a\\tb', 'a\\nb', 'a\\101b', 'a\\b', 'ab', 'a*b', 'a?b', 'a[1]b', 'a1b', '-n', '-', 'two', ' two',
          ''.join('%sn' % character for character in ODD if character not in '/>\n' and TEXT.fullmatch('a%sb' % character))]
-# Names that a report cannot have. A part of each is the name of something else.
-LEFT_OUT = ['two%s' % more for more in (*WHITE_SPACE, '\n', '\nwords', '>', '>words', '\u201d')]
+# Names that a report cannot have. Each is the name of something else when a part of it is missing.
+LEFT_OUT = ['two%s' % more for more in (*WHITE_SPACE, '\n', '\nwords', '>', '>words', '\u201d')] + ['a\rb']
 
 
 def _get_content(path):
@@ -664,7 +665,7 @@ async def test_an_operation_asks_every_requirement_of_the_plugin(services):
             checked += 1
             given, reported = '1%d' % checked, '2%d' % checked
             traits, others = set(_traits(executor.test)), [other.module for other in ability.requirements if other is not requirement]
-            agent = Agent(paw='bluepaw', group='blue', platform=executor.platform, executors=[executor.name], privilege='Elevated')
+            agent = await data_svc.store(Agent(paw='bluepaw', group='blue', platform=executor.platform, executors=[executor.name], privilege='Elevated'))
             source = await data_svc.store(Source(name='any', facts=[Fact(trait, given) for trait in traits]))
             operation = Operation(name='any', agents=[agent], adversary=Adversary(), planner=Planner(ignore_enforcement_modules=others), source=source)
             for trait in traits:
@@ -676,5 +677,6 @@ async def test_an_operation_asks_every_requirement_of_the_plugin(services):
             sources = {match['source'] for match in requirement.relationship_match}
             assert {fact.value for link in links for fact in link.used if fact.trait in sources} == {given}, (ability.ability_id, requirement.module)
             asked.add(requirement.module)
+            await data_svc.remove('agents', dict(paw=agent.paw))
     assert asked == REQUIREMENTS - {BaseRequirement.__module__}
     assert checked >= 22, checked

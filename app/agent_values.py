@@ -23,10 +23,12 @@ from plugins.response.app.requirements import source_fact
 
 WHOLE_NUMBER = re.compile(r'[0-9]{1,20}')  # one of 64 bits has at most 20 digits
 PROCESS_GUID = re.compile(r'[0-9A-Za-z+/_-]{1,128}={0,2}')  # the GUID of Sysmon, or the Base64 text that others write into Elasticsearch
-HASH_OR_BACKUP = re.compile(r'[0-9A-Za-z]{1,128}(\.[a-z]+)*')  # a hash, or what a command calls a backup, with the end of a packed file
-# Without typographic quotes, because PowerShell reads them like other quotes. A parser does not know the platform of the agent. And
-# without white space at its ends, because core leaves that out, and the rest can be the name of something else.
-TEXT = re.compile(r'(?!\s)[^\u201c-\u201e]+(?<!\s)')
+# A hash, or what a command calls a backup, with the end of a packed file. It has no >, so that a line with a name that has one is left out.
+HASH_OR_BACKUP = re.compile(r'[0-9A-Za-z]{1,128}(\.[a-z]+)*')
+LINE = re.compile(r'[^\r\n]+')  # core leaves out a line break, and the rest can be something else
+# A line without white space at its ends, because core leaves that out too, and without typographic quotes, because PowerShell reads
+# them like other quotes. A parser does not know the platform of the agent.
+TEXT = re.compile(r'(?!\s)[^\r\n\u201c-\u201e]+(?<!\s)')
 PROCESS_ID_TRAIT = 'host.process.id'
 TIME_RANGE_TRAIT = 'sysmon.time.range'
 FORMS = {
@@ -36,6 +38,7 @@ FORMS = {
     **dict.fromkeys(('directory.sensitive.backup', 'directory.sensitive.hash', 'file.backup.name', 'file.malicious.hash', 'file.sensitive.hash'), HASH_OR_BACKUP),
     **dict.fromkeys(('directory.sensitive.path', 'file.search.directory', 'file.sensitive.path', 'host.malicious.file', 'host.new.schtask',
                      'remote.suspicious.url'), TEXT),
+    **dict.fromkeys(('host.new.cronjob', 'host.user.name'), LINE),
 }
 
 
