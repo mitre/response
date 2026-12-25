@@ -225,6 +225,11 @@ STAND_IN = '''#!/bin/sh
 '''
 
 
+def _write_program(path, text):
+    path.write_text(text)
+    path.chmod(0o755)
+
+
 def _move(command, folder):
     """The command as the agent gets it, on one line, with folders of the test for the folders of the system."""
     def move(match):
@@ -241,8 +246,7 @@ async def _run(shell, command, values, kind, folder):
     programs, calls, system, work = folders = [folder / name for name in ('programs', 'calls', 'system', 'work')]
     for path in folders:
         path.mkdir(parents=True)
-    (folder / 'stand-in').write_text(STAND_IN)
-    (folder / 'stand-in').chmod(0o755)
+    _write_program(folder / 'stand-in', STAND_IN)
     for word in set(re.findall(r'[a-z][\w-]*', command)) | set(SHELLS):
         (programs / word).symlink_to(shutil.which(word) if word in SHELLS else folder / 'stand-in')
 
@@ -308,6 +312,14 @@ async def test_no_command_for_sh_gives_echo_more_than_a_constant(executors):
     commands = [command for _, executor in executors if executor.name == 'sh' for command in (executor.test, *executor.cleanup)]
     assert not [command for command in commands if re.search(r'\becho\b(?!(?:%s)*\s*(?:$|[;|&)>]))' % CONSTANT, command)], HOW
     assert len(commands) >= 40, len(commands)
+
+
+async def test_every_command_finds_what_a_user_names_in_the_same_way(executors):
+    """Also for the clean-up. Whether this one way is right is a question for test_what_is_watched_is_found_when_it_changes_and_put_back."""
+    commands = [command for _, executor in executors if executor.name == 'sh' for command in (executor.test, *executor.cleanup)]
+    searches = [search for command in commands for search in re.findall(r'\bfind \$\(.*', command)]
+    assert len({re.sub('-type [df]', '', search[:search.rindex('while')]) for search in searches}) == 1, HOW
+    assert len(searches) >= 12, len(searches)
 
 
 async def test_an_agent_with_one_executor_gets_each_command_for_it(services):
@@ -448,8 +460,7 @@ def run(tmp_path):
     programs.mkdir(parents=True)
     work.mkdir()
     for name in ('getent', 'dscl', 'crontab', 'rm'):
-        (programs / name).write_text(SYSTEM)
-        (programs / name).chmod(0o755)
+        _write_program(programs / name, SYSTEM)
     env = dict(HOME=str(tmp_path / AGENT), OLDPWD=str(tmp_path), FOLDER=str(tmp_path), CRONTAB=str(tmp_path / 'crontab'), PATH=os.pathsep.join([str(programs), os.environ['PATH']]))
 
     async def _run_command(shell, command, values=(), language=LANGUAGES[-1]):
@@ -547,6 +558,24 @@ async def test_a_command_changes_nothing_when_what_a_value_names_is_not_there(pl
         await run(shell, command, values)
         assert _get_files(tmp_path) == before, command
     assert len(commands) >= 7, len(commands)
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_search_has_no_hash_or_backup_of_something_else(executors, run, tmp_path, shell):
+    """Each command for sh that looks for what a user has named, when find gives a path and nobody can go there. The folder of the
+    agent is not taken instead."""
+    _write_program(tmp_path / AGENT / 'programs' / 'find', '#!/bin/sh\necho file/value\n')
+    (tmp_path / 'work' / 'file').write_text('')
+    before, checked = set(_get_files(tmp_path)), 0
+    for _, executor in executors:
+        targets = {config.target for parser in executor.parsers for config in parser.parserconfigs if FORMS.get(config.target) is HASH_OR_BACKUP}
+        if executor.name == 'sh' and targets and _traits(executor.test):
+            output = await run(shell, executor.test, {trait: 'any' for trait in _traits(executor.test)})
+            assert 'file/value>' in output
+            assert not [path for path in set(_get_files(tmp_path)) - before if path.is_file()], executor.test
+            assert not [fact for fact in (await _parse(executor, None, output)).facts if fact.trait.endswith('.hash')], executor.test
+            checked += 1
+    assert checked >= 8, checked
 
 
 # What a name can have in it. A report has one line for each name and > after it, and TEXT says which quotes no name has.
