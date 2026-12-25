@@ -65,9 +65,9 @@ END = 'ENDOFVALUE'
 # What a PowerShell command with a reported text may use. The code does not tell this.
 TAKES_TEXT = {'if', 'else', 'foreach', 'echo', 'Add-Content', 'Compress-Archive', 'Copy-Item', 'Expand-Archive', 'Get-ChildItem', 'Get-FileHash',
               'New-Item', 'Out-Null', 'Remove-Item', 'Test-Path', 'Unregister-ScheduledTask', 'Where-Object'}
-# The programs that a command for sh with a reported text may start. The first take the text as an argument, the others only do
-# something else, because they read more than a text in it. The code does not tell this.
-TAKES_ARGUMENT, OTHER_PROGRAMS = {'cp', 'crontab', 'mkdir', 'rm', 'sha256sum', 'shasum', 'tar'}, {'awk', 'cut', 'gzip'}
+# The programs that a command for sh with a reported text may start. The first take the text as an argument, also one that is only -,
+# the others only do something else, because they read more than a text in it. The code does not tell this.
+TAKES_ARGUMENT, OTHER_PROGRAMS = {'cp', 'crontab', 'mkdir', 'rm', 'tar'}, {'awk', 'cut', 'gzip', 'sha256sum', 'shasum'}
 # The options with which a program takes the next argument as it is, also one that begins with -. The code does not tell this.
 TAKES_VALUE = {('crontab', '-u')}
 SHELLS = [name for name in ('sh', 'bash', 'dash') if shutil.which(name)]
@@ -268,7 +268,8 @@ async def _run(shell, command, values, kind, folder):
 @pytest.mark.parametrize('shell', SHELLS)
 async def test_a_command_for_sh_does_the_same_with_every_value(places, tmp_path, shell, kind):
     """Once with a plain word for each value, once with a value that has every odd character, each with an n after it: some shells
-    print \\n as a new line, and once with a value that looks like an option. Only the value itself is another one."""
+    print \\n as a new line, once with a value that looks like an option, and once with only -, which has a meaning of its own for some
+    commands. Only the value itself is another one."""
     commands, used = {}, set()
     for place in places:
         rest = ''.join('%sn' % character for character in ODD if has_form(place.trait, 'x%sn' % character))
@@ -280,7 +281,8 @@ async def test_a_command_for_sh_does_the_same_with_every_value(places, tmp_path,
         odd = {trait: plain[trait] + rests[trait] for trait in rests}
         option = {trait: '-n' + 'n' * index for index, trait in enumerate(rests)}  # echo does not print this
         effects = await _run(shell, command, {**plain, **numbers}, kind, tmp_path / ('%d-plain' % number))
-        for name, others in (('odd', odd), ('option', {trait: value for trait, value in option.items() if has_form(trait, value)})):
+        for name, others in (('odd', odd), ('option', option), *((trait, {trait: '-'}) for trait in rests)):
+            others = {trait: value for trait, value in others.items() if has_form(trait, value)}
             expected = effects
             for trait, value in others.items():
                 expected = [effect.replace(plain[trait], value) for effect in expected]
@@ -290,7 +292,8 @@ async def test_a_command_for_sh_does_the_same_with_every_value(places, tmp_path,
         assert {name for name, arguments in started if 'value' in ''.join(arguments)} <= TAKES_ARGUMENT, NEW_PROGRAM % command
         before = [(name, arguments[:index]) for name, arguments in started for index, argument in enumerate(arguments) if argument.startswith('value')]
         used |= {(name, *others[-1:]) for name, others in before if '--' not in others}
-    assert used <= TAKES_VALUE, 'A value can begin with -. Put -- before it, or add the option before it to the list at the top of this file.'
+        used |= {(name, argument) for name, arguments in started for argument in arguments if argument.startswith('-') and 'value' in argument}
+    assert used <= TAKES_VALUE, 'A value can begin with -. Put -- before it, or add the option before it to the list at the top of this file. Keep it apart from the option.'
     assert not TAKES_VALUE - used, 'No command uses these any more.'
     assert len(commands) >= 8 and SHELLS, len(commands)
     assert not [name for name in TAKES_ARGUMENT | OTHER_PROGRAMS if not re.search(r'\b%s\b' % name, ' '.join(commands))], 'No command starts these any more.'
@@ -508,7 +511,7 @@ async def test_the_search_reports_every_new_cron_job_that_is_utf_8(executors, ru
 
 
 # What a name can have in it. A report has one line for each name and > after it, and TEXT says which quotes no name has.
-NAMES = ['two words', 'two  words', 'a\\tb', 'a\\nb', 'a\\101b', 'a\\b', 'ab', 'a*b', 'a?b', 'a[1]b', 'a1b', '-n',
+NAMES = ['two words', 'two  words', 'a\\tb', 'a\\nb', 'a\\101b', 'a\\b', 'ab', 'a*b', 'a?b', 'a[1]b', 'a1b', '-n', '-',
          ''.join('%sn' % character for character in ODD if character not in '/>\n' and TEXT.fullmatch(character))]
 
 
@@ -520,16 +523,16 @@ def _get_content(path):
 @pytest.mark.parametrize('shell', SHELLS)
 async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, run, tmp_path, shell, kind):
     """Every ability that reports a hash or a backup, for each path that a user gives, in which * is any text, or for the files that
-    it finds itself. Then the abilities that take what it has reported."""
+    it finds itself. Then the abilities that take what it has reported, also with the name as it is in the folder of the agent."""
     path_trait, hash_trait = '%s.sensitive.path' % kind, '%s.sensitive.hash' % kind
     here = [executor for _, executor in executors if executor.platform == PLATFORM and executor.name == 'sh']
     reports = [(executor, config.target) for executor in here for parser in executor.parsers if parser.module in PARSERS
                for config in parser.parserconfigs if config.source == path_trait]
     takes = {target: next(executor.test for executor in here if set(_traits(executor.test)) == {path_trait, target}) for _, target in reports}
     backup_trait, = set(takes) - {hash_trait}
-    folder, homes = tmp_path / 'things', [tmp_path / name for name in ('home/someone', 'root', 'Users/someone', 'var/root')]
+    folder, homes = tmp_path / 'work', [tmp_path / name for name in ('home/someone', 'root', 'Users/someone', 'var/root')]
     things, other = [folder / name for name in NAMES], folder / 'other'
-    for path in (folder, *homes):
+    for path in homes:
         path.mkdir(parents=True)
     for thing in things:
         if kind == 'file':
@@ -556,12 +559,14 @@ async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, 
     assert set(found[hash_trait]) == set(found[backup_trait]) and len(found[hash_trait]) >= len(NAMES)
 
     for path, known in found[hash_trait].items():
-        before = _get_content(pathlib.Path(path))
-        assert not await run(shell, takes[hash_trait], {path_trait: path, hash_trait: known})
-        pathlib.Path(path, *(['new'] if kind == 'directory' else [])).write_text('other')
-        assert await run(shell, takes[hash_trait], {path_trait: path, hash_trait: known}) == path + '\n'
-        await run(shell, takes[backup_trait], {path_trait: path, backup_trait: found[backup_trait][path]})
-        assert _get_content(pathlib.Path(path)) == before, path
+        before, names = _get_content(pathlib.Path(path)), (path, os.path.relpath(path, folder))
+        for name in names:
+            assert not await run(shell, takes[hash_trait], {path_trait: name, hash_trait: known}), name
+        for name in names:
+            pathlib.Path(path, *(['new'] if kind == 'directory' else [])).write_text('other')
+            assert await run(shell, takes[hash_trait], {path_trait: name, hash_trait: known}) == name + '\n'
+            await run(shell, takes[backup_trait], {path_trait: name, backup_trait: found[backup_trait][path]})
+            assert _get_content(pathlib.Path(path)) == before, name
 
     for executor, target in reports:
         await run(shell, executor.test, {path_trait: folder / '*'})

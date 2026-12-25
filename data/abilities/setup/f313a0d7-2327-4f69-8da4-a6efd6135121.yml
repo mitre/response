@@ -13,7 +13,7 @@
           path=${0+#{file.sensitive.path}};
           IFS='';
           find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type f 2>/dev/null | while read -r file; do
-            hash=$(sha256sum -- "$file" | cut -d' ' -f1);
+            hash=$(sha256sum < "$file" | cut -d' ' -f1);
             printf '%s>%s\n' "$file" "$hash";
           done
         parsers:
@@ -27,7 +27,7 @@
           path=${0+#{file.sensitive.path}};
           IFS='';
           find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type f 2>/dev/null | while read -r file; do
-            hash=$(shasum -a 256 -- "$file" | cut -d' ' -f1);
+            hash=$(shasum -a 256 < "$file" | cut -d' ' -f1);
             printf '%s>%s\n' "$file" "$hash";
           done
         parsers:
