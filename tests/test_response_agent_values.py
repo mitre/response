@@ -401,9 +401,15 @@ def test_each_parser_has_an_example():
     assert set(OUTPUTS) == PARSERS
 
 
-async def _parse(executor, value, output=None):
+def _set_result(link, exit_code):
+    """As an agent reports it: a command with another exit code than 0 has failed, and core reads nothing from it."""
+    link.set_result(link.states['ERROR' if exit_code else 'SUCCESS'], exit_code)
+
+
+async def _parse(executor, value, output=None, exit_code=0):
     """What core learns from a command that prints this value, or exactly this output: a link with its facts and relationships."""
-    link = Link(command='', paw='bluepaw', ability=MagicMock(ability_id='any'), executor=executor, status=0)
+    link = Link(command='', paw='bluepaw', ability=MagicMock(ability_id='any'), executor=executor)
+    _set_result(link, exit_code)
     link.used = [Fact(trait, 'given') for trait in dict.fromkeys(_traits(executor.command))]
     for parser in executor.parsers:
         await link.parse(None, BaseWorld.encode_string(OUTPUTS[parser.module](value) if output is None else output))
@@ -510,6 +516,10 @@ def run(tmp_path):
         (tmp_path / EXIT_CODE).write_text(str(result.returncode))
         return result.stdout.decode()
     return _run_command
+
+
+def _get_exit_code(folder):
+    return int((folder / EXIT_CODE).read_text())
 
 
 WHITE_SPACE = [chr(code) for code in range(sys.maxunicode) if chr(code).isspace() and chr(code) != '\n']  # what a parser and core cut
@@ -665,7 +675,7 @@ async def test_a_backup_that_is_empty_or_missing_is_not_put_back(executors, run,
             watched.write_text('after')
             before = _get_files(tmp_path)
             output = await run(shell, command, values)
-            lines, failed = (output + (tmp_path / ERRORS).read_text()).splitlines(), (tmp_path / EXIT_CODE).read_text() != '0'
+            lines, failed = (output + (tmp_path / ERRORS).read_text()).splitlines(), _get_exit_code(tmp_path) != 0
             if state == 'whole':
                 is_right = watched.read_text() == 'before' and not failed and not lines
             else:
@@ -698,7 +708,7 @@ async def test_a_part_of_a_backup_is_never_put_back(executors, run, tmp_path, sh
         assert not full_at or (tmp_path / ERRORS).read_text(), 'This command has not found the disk full: %s' % maker.test
         for path in watched if not full_at else ():
             path.write_text('')
-        for relationship in (await _parse(maker, None, output)).relationships:
+        for relationship in (await _parse(maker, None, output, _get_exit_code(tmp_path))).relationships:
             reported = {fact.trait: fact.value for fact in (relationship.source, relationship.target)}
             for _, command in restores:
                 if set(_traits(command)) == set(reported):
@@ -708,6 +718,63 @@ async def test_a_part_of_a_backup_is_never_put_back(executors, run, tmp_path, sh
         whole = [path for path in watched if path.read_text().startswith(text)]
         assert whole == watched if full_at else whole, (maker.test, whole)
     assert len(makers) >= 4, len(makers)
+
+
+AS_USER = pytest.mark.skipif(os.geteuid() == 0, reason='root can read and write every file')
+
+
+@AS_USER
+@pytest.mark.parametrize('platform', ['linux', 'darwin'])
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_one_file_that_cannot_be_read_takes_no_other_away(executors, run, tmp_path, shell, platform):
+    """Each command for sh that reports a hash or a backup of several things. The first or the last of them cannot be read, or it is not
+    there and cannot be created. Core still learns everything about the others, and their backups are there. Of a directory it is the
+    file in it that cannot be read, because find on macOS leaves out a directory where nobody can go."""
+    folder, checked = tmp_path / 'work', []
+
+    async def _get_reported(executor):
+        output = await run(shell, executor.test, {trait: folder / trait.split('.')[0] / '*' for trait in _traits(executor.test)}, LANGUAGES[0])
+        link = await _parse(executor, None, output, _get_exit_code(tmp_path))
+        return {pathlib.Path(relationship.source.value): relationship.target.value for relationship in link.relationships}
+
+    for name in ('one', 'two', 'three'):
+        (folder / 'directory' / name).mkdir(parents=True)
+        for path in (folder / 'file' / name, folder / 'directory' / name / 'inside'):
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(name)
+    for home in ('home/someone', 'root', 'Users/someone', 'var/root'):
+        (tmp_path / home).mkdir(parents=True)
+    for executor in [executor for _, executor in executors if executor.name == 'sh' and executor.platform == platform]:
+        targets = {config.target for parser in executor.parsers for config in parser.parserconfigs if FORMS.get(config.target) is HASH_OR_BACKUP}
+        if not targets:
+            continue
+        everything = list(await _get_reported(executor))
+        if not everything:
+            assert platform != PLATFORM, executor.test  # this system may not have the programs of the other one
+            continue
+        assert len(everything) >= 3, executor.test
+        for path, is_there in itertools.product((everything[0], everything[-1]), (True, False)):
+            place = path.parent if not is_there else path if path.is_file() else path / 'inside'
+            aside, mode = tmp_path / AGENT / 'aside', place.stat().st_mode
+            if not is_there:
+                path.rename(aside)
+            place.chmod(0 if is_there else 0o555)
+            try:
+                reported = await _get_reported(executor)
+            finally:
+                place.chmod(mode)  # pytest has to remove it
+            if is_there:
+                assert (tmp_path / ERRORS).read_text(), 'This command has not come to what it cannot read: %s' % executor.test
+            else:
+                aside.rename(path)
+            others = set(everything) - {path}
+            assert others <= set(reported), (path, is_there, executor.test)
+            for other in others if _get_backup_configs(executor) else ():
+                backup = _get_backups(tmp_path) / reported[other]
+                assert backup.read_bytes() == other.read_bytes() if other.is_file() else backup.stat().st_size, (other, executor.test)
+        checked.append(executor)
+    assert len([executor for executor in checked if _get_backup_configs(executor)]) >= 3
+    assert len(checked) >= (6 if platform == PLATFORM else 3), len(checked)
 
 
 async def test_a_powershell_command_looks_at_a_backup_before_it_changes_something(executors):
@@ -751,7 +818,7 @@ async def test_a_search_has_no_hash_or_backup_of_something_else(executors, run, 
             before = set(_get_files(tmp_path))
             output = await run(shell, executor.test, {trait: 'any' for trait in _traits(executor.test)}, LANGUAGES[0])
             assert 'file/value' in output + (tmp_path / ERRORS).read_text(), 'The command has not come to the second path.'
-            reported = {relationship.source.value: relationship.target for relationship in (await _parse(executor, None, output)).relationships}
+            reported = {relationship.source.value: relationship.target for relationship in (await _parse(executor, None, output, _get_exit_code(tmp_path))).relationships}
             second = reported.pop('file/value', None)
             assert not second or not second.trait.endswith('.hash'), executor.test
             assert reported or executor.platform != PLATFORM, executor.test  # this system may not have the programs of the other one
@@ -805,7 +872,7 @@ async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, 
     for executor, target in reports:
         for given in names + ['*'] if path_trait in _traits(executor.test) else [None]:
             output = await run(shell, executor.test, {path_trait: folder / (given or '')})
-            pairs = [(relationship.source.value, relationship.target.value) for relationship in (await _parse(executor, None, output)).relationships]
+            pairs = [(relationship.source.value, relationship.target.value) for relationship in (await _parse(executor, None, output, _get_exit_code(tmp_path))).relationships]
             if given:
                 named = re.compile('[^/]*'.join(re.escape(part) for part in given.split('*')))
                 expected = [folder / name for name in names if named.fullmatch(name)]
@@ -845,17 +912,25 @@ ONLY_FILES = pytest.mark.xfail(strict=True, raises=AssertionError, reason='A dir
 
 
 @pytest.mark.parametrize('kind, given', [('file', '*'), ('file', None), ('directory', '*'), pytest.param('directory', None, marks=ONLY_FILES)])
-@pytest.mark.parametrize('platform', ['linux', 'darwin', 'windows'])
-async def test_an_operation_puts_back_what_a_user_names(services, run, tmp_path, platform, kind, given):
+@pytest.mark.parametrize('platform, unreadable', [
+    ('linux', None), ('darwin', None), ('windows', None), *(pytest.param(PLATFORM, name, marks=AS_USER) for name in ('first of all', 'very last'))])
+async def test_an_operation_puts_back_what_a_user_names(services, run, tmp_path, platform, unreadable, kind, given):
     """With every ability that takes the path, from the search to the restore, whether the user gives two paths themselves or one with *.
     An agent gets only a backup that it has made, and only the one of the same path. One agent has made none, so it restores nothing. On the
-    platform of this machine the first agent does what its commands say."""
+    platform of this machine the first agent does what its commands say, and what they return decides whether core reads the output. There
+    the first or the last thing that the user names is also one that nobody can read: it takes nothing away from the others."""
     data_svc, planning_svc, path_trait = services['data_svc'], PlanningService(), '%s.sensitive.path' % kind
     things = [tmp_path / 'work' / name for name in ('one', 'two')]
     texts = {thing if kind == 'file' else thing / 'inside': 'before in %s' % thing.name for thing in things}
     for path, text in texts.items():
         path.parent.mkdir(exist_ok=True)
         path.write_text(text)
+    named = [*things, tmp_path / 'work' / unreadable] if unreadable else things
+    for thing in named[len(things):]:
+        closed = thing if kind == 'file' else thing / 'inside'
+        closed.parent.mkdir(exist_ok=True)
+        closed.write_text('secret')
+        closed.chmod(0)
     abilities = [ability for ability in await data_svc.locate('abilities') for executor in ability.executors
                  if executor.platform == platform and path_trait in _traits(executor.test)]
     backup_trait, = {config.target for ability in abilities for executor in ability.executors for parser in executor.parsers
@@ -864,7 +939,7 @@ async def test_an_operation_puts_back_what_a_user_names(services, run, tmp_path,
     first, _, without = agents = [await data_svc.store(Agent(paw=paw, group='blue', platform=platform, executors=names, privilege='Elevated'))
                                   for paw in ('first', 'second', 'without')]
     source = await data_svc.store(Source(name='any', facts=[Fact(path_trait, str(tmp_path / 'work' / given))] if given else
-                                         [Fact(path_trait, str(thing)) for thing in things]))
+                                         [Fact(path_trait, str(thing)) for thing in sorted(named)]))
     operation = Operation(name='any', agents=agents, adversary=Adversary(), planner=Planner(), source=source)
     await operation._init_source()
 
@@ -872,21 +947,23 @@ async def test_an_operation_puts_back_what_a_user_names(services, run, tmp_path,
     for change in ('after', None, None):  # the last two rounds are for the search and the restore
         for agent, ability in itertools.product(agents, abilities):
             for link in await planning_svc.generate_and_trim_links(agent, operation, [ability]):
-                values = {fact.trait: fact.value for fact in link.used}
+                values, exit_code = {fact.trait: fact.value for fact in link.used}, 0
                 if agent is first and platform == PLATFORM:
                     output = await run('sh', link.executor.test, values)
+                    exit_code = _get_exit_code(tmp_path)
                 else:
                     output = '' if agent is without else _report(link, [thing for thing in things if thing.match(values[path_trait])])
                 if backup_trait in values:
                     restored.setdefault(agent.paw, []).append(values)
-                link.set_result(link.states['SUCCESS'], 0)
+                _set_result(link, exit_code)
                 link.finish = link.get_current_timestamp()
                 operation.add_link(link)
                 await link.parse(operation, BaseWorld.encode_string(output))
         for path in texts if change else ():
             path.write_text(change)
-    made = {fact.value: fact.collected_by for fact in await operation.all_facts() if fact.trait == backup_trait}
-    of_path = {relationship.target.value: relationship.source.value for relationship in await operation.all_relationships() if relationship.edge == 'has_backup'}
+    of_path = {relationship.target.value: relationship.source.value for relationship in await operation.all_relationships()
+               if relationship.edge == 'has_backup' and relationship.source.value in map(str, things)}
+    made = {fact.value: fact.collected_by for fact in await operation.all_facts() if fact.trait == backup_trait and fact.value in of_path}
     assert len(made) == len(things) * (len(agents) - 1)
     assert {paw: sorted((values[path_trait], of_path[values[backup_trait]], made[values[backup_trait]]) for values in taken) for paw, taken in restored.items()} == \
         {agent.paw: [(str(thing), str(thing), [agent.paw]) for thing in things] for agent in agents if agent is not without}

@@ -27,8 +27,9 @@
               then touch $file;
             fi;
             randname=$(head /dev/urandom | tr -dc A-Za-z0-9 | head -c 13);
-            cp $file /tmp/sensitive_file_backups/$randname &&
-            printf '%s>%s\n' "$file" "$randname";
+            if cp $file /tmp/sensitive_file_backups/$randname;
+              then printf '%s>%s\n' "$file" "$randname";
+            fi;
           done
         parsers:
           plugins.response.app.parsers.key_value:
@@ -74,8 +75,9 @@
               then touch $file;
             fi;
             randname=$(head /dev/urandom | LC_ALL=C tr -dc A-Za-z0-9 | head -c 13);
-            cp $file /tmp/sensitive_file_backups/$randname &&
-            printf '%s>%s\n' "$file" "$randname";
+            if cp $file /tmp/sensitive_file_backups/$randname;
+              then printf '%s>%s\n' "$file" "$randname";
+            fi;
           done
         parsers:
           plugins.response.app.parsers.key_value:

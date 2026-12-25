@@ -18,7 +18,8 @@ name with a line break, because a report has one line for each name.
 A command that puts a backup back looks first whether the file is there and has a size. If not, it changes nothing, says so in one
 line and fails: tar on macOS takes an empty file for an archive with nothing in it. A full disk leaves an empty file only of a small
 one, of a larger one it leaves the first part, and nothing shows that the rest of it is missing. A command that copies a file as a
-backup therefore keeps or reports the copy only when all of it could be written.
+backup therefore keeps or reports the copy only when all of it could be written. It does not fail when it cannot copy one
+file of several, because core reads nothing from a command that has failed, also not the backups of the other files.
 """
 import logging
 import re
