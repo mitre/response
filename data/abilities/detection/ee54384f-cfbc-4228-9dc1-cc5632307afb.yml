@@ -19,7 +19,7 @@
             done);
           done;
           cat /tmp/cron_jobs | sort > /tmp/new_cronjobs_list.txt;
-          comm -13 /tmp/baseline_cronjobs_list.txt /tmp/new_cronjobs_list.txt;
+          comm -13 /tmp/known_cron_jobs_list.txt /tmp/new_cronjobs_list.txt;
           rm -f /tmp/cron_jobs;
           rm -f /tmp/new_cronjobs_list.txt;
         parsers:
@@ -38,7 +38,7 @@
             done);
           done;
           cat /tmp/cron_jobs | sort > /tmp/new_cronjobs_list.txt;
-          comm -13 /tmp/baseline_cronjobs_list.txt /tmp/new_cronjobs_list.txt;
+          comm -13 /tmp/known_cron_jobs_list.txt /tmp/new_cronjobs_list.txt;
           rm -f /tmp/cron_jobs;
           rm -f /tmp/new_cronjobs_list.txt;
         parsers:

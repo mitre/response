@@ -47,6 +47,7 @@ PARSERS, REQUIREMENTS = ({'plugins.response.app.%s.%s' % (kind, os.path.splitext
                           for path in glob.glob(os.path.join(PLUGIN_DIR, 'app', kind, '*.py'))} for kind in ('parsers', 'requirements'))
 KNOW_CRON_JOBS, FIND_CRON_JOBS = 'ba907d7a-b334-47e7-b652-4e481b5aa534', 'ee54384f-cfbc-4228-9dc1-cc5632307afb'
 REMOVE_CRON_JOB = '32e563bb-ba06-4bcc-b817-fc2c434c0b66'
+EARLIER_LIST = '/tmp/baseline_cronjobs_list.txt'  # where earlier versions kept the known cron jobs
 VARIABLE = BasePlanningService.re_variable
 HOW = 'The top of app/agent_values.py says how a value goes into a command.'
 NEW_PROGRAM = 'This command uses something new. If it takes a text as it is, add it to the list at the top of this file: %s'
@@ -441,6 +442,9 @@ async def test_a_new_cron_job_is_found_and_removed_whatever_its_text(executors, 
     old = ['\t0 2 * * * stays \r'] + [job.strip() + more for number, job in enumerate(new) for more in ('x', BESIDE[number % len(BESIDE)])]
     crontab = tmp_path / 'crontab'
     crontab.write_bytes('\n'.join(old + ['']).encode())
+    earlier_list = pathlib.Path(_move(' ' + EARLIER_LIST, tmp_path).strip())
+    earlier_list.write_text('\n')  # some of the known jobs stand there in another form
+    assert not (await run(shell, find.test)).strip(), 'The search must not compare with the list of an earlier version'
     await run(shell, know.test)
     old[1:1] = ['# 0 3 * * * a comment', ' \t# 0 3 * * * a comment']
     crontab.write_bytes('\n'.join(old[:9] + new + old[9:] + ['']).encode())
