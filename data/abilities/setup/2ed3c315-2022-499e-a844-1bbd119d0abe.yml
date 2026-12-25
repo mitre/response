@@ -16,7 +16,7 @@
             if [ -z "$(ls -A -- "$directory")" ]; then
               touch -- "$directory/.bak";
             fi;
-            (cd -- "$directory" && tar -czf /tmp/dir_sens_comp .);
+            (cd -P -- "$directory" && tar -czf /tmp/dir_sens_comp .);
             hash=$(sha256sum /tmp/dir_sens_comp | cut -d' ' -f1);
             printf '%s>%s\n' "$directory" "$hash";
             rm -f /tmp/dir_sens_comp;
@@ -41,7 +41,7 @@
             if [ -z "$(ls -A -- "$directory")" ]; then
               touch -- "$directory/.bak";
             fi;
-            (cd -- "$directory" && tar -cf - .) | gzip --no-name > /tmp/dir_sens_comp;
+            (cd -P -- "$directory" && tar -cf - .) | gzip --no-name > /tmp/dir_sens_comp;
             hash=$(shasum -a 256 /tmp/dir_sens_comp | cut -d' ' -f1);
             printf '%s>%s\n' "$directory" "$hash";
             rm -f /tmp/dir_sens_comp;

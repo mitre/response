@@ -18,7 +18,7 @@
               touch -- "$directory/.bak";
             fi;
             randname=$(head /dev/urandom | tr -dc A-Za-z0-9 | head -c 13);
-            (cd -- "$directory" && tar -czf /tmp/sensitive_file_backups/$randname.tar.gz .);
+            (cd -P -- "$directory" && tar -czf /tmp/sensitive_file_backups/$randname.tar.gz .);
             printf '%s>%s\n' "$directory" "$randname.tar.gz";
           done
         parsers:
@@ -44,7 +44,7 @@
               touch -- "$directory/.bak";
             fi;
             randname=$(head /dev/urandom | LC_ALL=C tr -dc A-Za-z0-9 | head -c 13);
-            (cd -- "$directory" && tar -czf /tmp/sensitive_file_backups/$randname.tar.gz .);
+            (cd -P -- "$directory" && tar -czf /tmp/sensitive_file_backups/$randname.tar.gz .);
             printf '%s>%s\n' "$directory" "$randname.tar.gz";
           done
         parsers:

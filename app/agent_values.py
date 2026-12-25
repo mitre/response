@@ -6,8 +6,9 @@ process, whatever the program is. The traits that stand there have a form here, 
 Any other text goes into a command like this, and tests/test_response_agent_values.py checks it for every ability:
 - sh: name=${0+#{trait}}; and then "$name". The variable holds the text as the agent has reported it. A text can begin with -, so
   that it stands after -- or directly after an option that takes a value, never in one argument with the option. A text can also be
-  only -, which is no name for cd and for the programs that compute a hash: cd "$name/" and sha256sum < "$name" always mean the
-  name. The command changes to a directory before it starts tar, because tar can read a backslash in the name after -C.
+  only -, which is no name for cd and for the programs that compute a hash: cd -P "$name/" and sha256sum < "$name" always mean the
+  name. Without -P, cd reads .. after a symbolic link in another way than all other programs. The command changes to a directory
+  before it starts tar, because tar can read a backslash in the name after -C.
 - PowerShell: "#{trait}" as an argument.
 
 A command for sh prints a text with printf, because some shells read a backslash in what echo prints. In a path that a user gives,

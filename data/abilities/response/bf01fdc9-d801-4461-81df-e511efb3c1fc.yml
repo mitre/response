@@ -13,7 +13,7 @@
           backup=${0+#{directory.sensitive.backup}};
           directory=${0+#{directory.sensitive.path}};
           mkdir -p -- "$directory" && rm -r -- "$directory"/*;
-          (cd -- "$directory/" && tar -xzf "/tmp/sensitive_file_backups/$backup");
+          (cd -P -- "$directory/" && tar -xzf "/tmp/sensitive_file_backups/$backup");
     darwin:
       sh:
         *cmd

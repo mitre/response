@@ -573,9 +573,11 @@ async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, 
     takes = {target: next(executor.test for executor in here if set(_traits(executor.test)) == {path_trait, target}) for _, target in reports}
     backup_trait, = set(takes) - {hash_trait}
     folder, homes = tmp_path / 'work', [tmp_path / name for name in ('home/someone', 'root', 'Users/someone', 'var/root')]
-    for path in homes:
+    for path in (*homes, tmp_path / 'elsewhere' / 'inside'):
         path.mkdir(parents=True)
-    things, other = [folder / name for name in NAMES + LEFT_OUT], folder / 'other'
+    (folder / 'link').symlink_to(tmp_path / 'elsewhere' / 'inside')
+    names = NAMES + ['link/../two']  # this one is elsewhere, and not what stands beside the link
+    things, other = [folder / name for name in names + LEFT_OUT], folder / 'other'
     for thing in things:
         if kind == 'file':
             thing.write_text(str(thing))
@@ -588,17 +590,17 @@ async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, 
 
     found = {target: {} for target in takes}
     for executor, target in reports:
-        for given in NAMES + ['*'] if path_trait in _traits(executor.test) else [None]:
+        for given in names + ['*'] if path_trait in _traits(executor.test) else [None]:
             output = await run(shell, executor.test, {path_trait: folder / (given or '')})
             pairs = [(relationship.source.value, relationship.target.value) for relationship in (await _parse(executor, None, output)).relationships]
             if given:
                 named = re.compile('[^/]*'.join(re.escape(part) for part in given.split('*')))
-                expected = [folder / name for name in NAMES if named.fullmatch(name)]
+                expected = [folder / name for name in names if named.fullmatch(name)]
             else:
                 expected = [path for top in (*homes, tmp_path / 'etc') for path in top.rglob('*')]
             assert sorted(path for path, _ in pairs) == sorted(map(str, expected)) != [], (given, executor.test)
             found[target].update(pairs)
-    assert set(found[hash_trait]) == set(found[backup_trait]) and len(found[hash_trait]) >= len(NAMES)
+    assert set(found[hash_trait]) == set(found[backup_trait]) and len(found[hash_trait]) >= len(names)
 
     for path, known in found[hash_trait].items():
         before, ways = _get_content(pathlib.Path(path)), [way for way in (path, path.removeprefix('%s/' % folder)) if TEXT.fullmatch(way)]
@@ -612,7 +614,7 @@ async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, 
 
     for executor, target in reports:
         await run(shell, executor.test, {path_trait: folder / '*'})
-        for command, name in itertools.product(executor.cleanup, NAMES):
+        for command, name in itertools.product(executor.cleanup, names):
             await run(shell, command, {path_trait: folder / name})
         assert [_get_content(thing) for thing in things] == contents
         assert target == hash_trait or not (tmp_path / 'tmp' / 'sensitive_file_backups').exists()
