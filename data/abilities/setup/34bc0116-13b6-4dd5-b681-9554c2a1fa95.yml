@@ -15,7 +15,7 @@
           IFS='';
           find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type f ! -path "$(printf '*\n*')" 2>/dev/null | while read -r file; do
             randname=$(head /dev/urandom | tr -dc A-Za-z0-9 | head -c 13);
-            cp -- "$file" /tmp/sensitive_file_backups/$randname;
+            cp -- "$file" /tmp/sensitive_file_backups/$randname &&
             printf '%s>%s\n' "$file" "$randname";
           done
         parsers:
@@ -33,7 +33,7 @@
           IFS='';
           find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type f ! -path "$(printf '*\n*')" 2>/dev/null | while read -r file; do
             randname=$(head /dev/urandom | LC_ALL=C tr -dc A-Za-z0-9 | head -c 13);
-            cp -- "$file" /tmp/sensitive_file_backups/$randname;
+            cp -- "$file" /tmp/sensitive_file_backups/$randname &&
             printf '%s>%s\n' "$file" "$randname";
           done
         parsers:
@@ -51,7 +51,7 @@
           Get-Item #{file.sensitive.path} -EA silentlycontinue | Where-Object { -not ($_ -is [System.IO.DirectoryInfo]) } | foreach-object {
             $randname = -join (( 0x41..0x5A) + ( 0x61..0x7A) | Get-Random -Count 13 | % {[char]$_});
             Copy-Item $_.FullName -Destination "C:\Users\Public\sensitive_file_backups\$randname";
-            $output = "$($output)$($_.FullName)>$($randname)`n"
+            if ($?) { $output = "$($output)$($_.FullName)>$($randname)`n" };
           };
           $output;
         parsers:

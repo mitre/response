@@ -11,7 +11,9 @@ import json
 import os
 import pathlib
 import re
+import resource
 import shutil
+import signal
 import string
 import subprocess
 import sys
@@ -72,7 +74,7 @@ TAKES_ARGUMENT, OTHER_PROGRAMS = {'cp', 'crontab', 'mkdir', 'rm', 'tar'}, {'awk'
 # The options with which a program takes the next argument as it is, also one that begins with -. The code does not tell this.
 TAKES_VALUE = {('crontab', '-u')}
 # How a command starts to put a file or a directory in a place. The code does not tell this.
-PUTS = re.compile(r'\b(cp|mv|tar -x\w*|Copy-Item|Move-Item|Expand-Archive)\b')
+PUTS = re.compile(r'\b(cp|mv|cat(?=[^;|]*>)|tar -x\w*|Copy-Item|Move-Item|Expand-Archive)\b')
 SHELLS = [name for name in ('sh', 'bash', 'dash') if shutil.which(name)]
 PLATFORM = 'darwin' if sys.platform == 'darwin' else 'linux'
 # What a command prints so that the parser finds this value at each place where it looks for one. The code does not tell this.
@@ -471,6 +473,7 @@ async def test_the_log_says_that_a_parser_left_something_out(executors, caplog):
 # In the folder of a test: what the agent has itself, and there the errors of its last command and the exit code.
 AGENT, ERRORS, EXIT_CODE = 'agent', 'agent/errors', 'agent/exit_code'
 LANGUAGES = ['C', 'C.UTF-8']  # of the agent, which often has the first if the system has started it
+FULL_AT = 2 ** 16  # bytes of a file that a full disk still takes
 # What the commands below ask for the users and their jobs: there is one user, whose crontab is a file of the test. rm only takes
 # files of the test, so that a wrong command does no harm.
 SYSTEM = '''#!/bin/sh
@@ -487,7 +490,7 @@ esac
 @pytest.fixture
 def run(tmp_path):
     """Run a command in a real shell with the real programs of this machine, and return its output. Its errors and its exit code
-    are in files."""
+    are in files. With full_at no file gets larger than that: a program writes the first part and then gets an error, as on a full disk."""
     programs, work = tmp_path / AGENT / 'programs', tmp_path / 'work'
     programs.mkdir(parents=True)
     work.mkdir()
@@ -495,9 +498,14 @@ def run(tmp_path):
         _write_program(programs / name, SYSTEM)
     env = dict(HOME=str(tmp_path / AGENT), OLDPWD=str(tmp_path), FOLDER=str(tmp_path), CRONTAB=str(tmp_path / 'crontab'), PATH=os.pathsep.join([str(programs), os.environ['PATH']]))
 
-    async def _run_command(shell, command, values=(), language=LANGUAGES[-1]):
+    async def _run_command(shell, command, values=(), language=LANGUAGES[-1], full_at=None):
+        def fill_disk():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (full_at, full_at))
+
         built = await _build(_move(command, tmp_path), dict(values), 'sh')
-        result = subprocess.run([shutil.which(shell), '-c', built], cwd=work, env=dict(env, LANG=language), capture_output=True, timeout=60)
+        result = subprocess.run([shutil.which(shell), '-c', built], cwd=work, env=dict(env, LANG=language), capture_output=True, timeout=60,
+                                preexec_fn=fill_disk if full_at else None)
         (tmp_path / ERRORS).write_bytes(result.stderr)
         (tmp_path / EXIT_CODE).write_text(str(result.returncode))
         return result.stdout.decode()
@@ -605,10 +613,14 @@ async def test_a_command_changes_nothing_when_what_a_value_names_is_not_there(pl
     assert len(commands) >= 7, len(commands)
 
 
+def _get_backup_configs(executor):
+    return [config for parser in executor.parsers for config in parser.parserconfigs if config.edge == 'has_backup']
+
+
 def _get_restores(executors, names):
     """Each command that puts a backup back, with its executor: one that takes a backup from a report, and a clean-up that puts
     something in a place."""
-    backups = {config.target for _, executor in executors for parser in executor.parsers for config in parser.parserconfigs if config.edge == 'has_backup'}
+    backups = {config.target for _, executor in executors for config in _get_backup_configs(executor)}
     return [(executor, command) for _, executor in executors if executor.name in names for command in (executor.test, *executor.cleanup)
             if backups & set(_traits(command)) or command in executor.cleanup and PUTS.search(command)]
 
@@ -665,6 +677,39 @@ async def test_a_backup_that_is_empty_or_missing_is_not_put_back(executors, run,
     assert len(restores) >= 3, len(restores)
 
 
+@pytest.mark.parametrize('platform', ['linux', 'darwin'])
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_part_of_a_backup_is_never_put_back(executors, run, tmp_path, shell, platform):
+    """From each command for sh that makes a backup to each one that puts it back, a clean-up too. When the disk is full before the backup
+    is whole, everything that is watched stays as it is. With enough space the same commands put it back."""
+    restores = [(executor, command) for executor, command in _get_restores(executors, ['sh']) if executor.platform == platform]
+    makers = [executor for _, executor in executors if executor.platform == platform and executor.name == 'sh' and _get_backup_configs(executor)]
+    makers += [executor for executor, command in restores if command in executor.cleanup]
+    text = os.urandom(FULL_AT).hex()  # tar cannot make it smaller than FULL_AT
+    paths = {trait: tmp_path / 'work' / trait.split('.')[0] for trait in ('file.sensitive.path', 'directory.sensitive.path')}
+    watched = [tmp_path / name for name in ('home/someone/.profile', 'Users/someone/.profile', 'etc/profile', 'etc/hosts')] + \
+              [paths['file.sensitive.path'], paths['directory.sensitive.path'] / 'inside']
+    for maker, full_at in itertools.product(makers, (FULL_AT, None)):
+        for path in watched:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        values = {trait: paths.get(trait, 'value') for trait in _traits(maker.test)}
+        output = await run(shell, maker.test, values, LANGUAGES[0], full_at)
+        assert not full_at or (tmp_path / ERRORS).read_text(), 'This command has not found the disk full: %s' % maker.test
+        for path in watched if not full_at else ():
+            path.write_text('')
+        for relationship in (await _parse(maker, None, output)).relationships:
+            reported = {fact.trait: fact.value for fact in (relationship.source, relationship.target)}
+            for _, command in restores:
+                if set(_traits(command)) == set(reported):
+                    await run(shell, command, reported)
+        for command in maker.cleanup if not _get_backup_configs(maker) else ():
+            await run(shell, command, values)
+        whole = [path for path in watched if path.read_text().startswith(text)]
+        assert whole == watched if full_at else whole, (maker.test, whole)
+    assert len(makers) >= 4, len(makers)
+
+
 async def test_a_powershell_command_looks_at_a_backup_before_it_changes_something(executors):
     """Each command for PowerShell that puts a backup back, also a clean-up. PowerShell is not here to run it, so this asks for one way
     to write it: the look at the size of the file comes first, and what follows takes the same file."""
@@ -676,6 +721,19 @@ async def test_a_powershell_command_looks_at_a_backup_before_it_changes_somethin
         assert re.search(r'%s [^;|]*%s(?!\w)' % (PUTS.pattern, re.escape(look.group(1))), command[look.end():]), command
         assert 'backup' not in re.sub(r'%s(?!\w)|#\{.*?\}' % re.escape(look.group(1)), '', command[look.end():]), command
     assert len(restores) >= 3, len(restores)
+
+
+async def test_a_powershell_command_keeps_or_reports_a_copy_only_when_it_has_worked(executors):
+    """Each command for PowerShell that copies a file as a backup, also when its clean-up puts it back. PowerShell is not here to run it, so
+    this asks for one way to write it: the next thing after the copy is the question whether it has worked, and nothing else comes from it."""
+    of_clean_up = [executor for executor, command in _get_restores(executors, ['psh', 'pwsh']) if command in executor.cleanup]
+    makers = of_clean_up + [executor for _, executor in executors if executor.name in ('psh', 'pwsh') and _get_backup_configs(executor)]
+    commands = [executor.test for executor in makers if 'Copy-Item' in executor.test]
+    for command in commands:
+        for after in command.split('Copy-Item')[1:]:
+            assert re.match(r'[^;|]*;\s*if \((\$\?\) \{ \$output = [^;]*\};|-not \$\?\) \{ Remove-Item )', after), command
+        assert command.count('$output = "$($output)') == command.count('if ($?) { $output = "$($output)'), command
+    assert len(commands) >= 3, len(commands)
 
 
 @pytest.mark.parametrize('shell', SHELLS)
@@ -692,7 +750,7 @@ async def test_a_search_has_no_hash_or_backup_of_something_else(executors, run, 
         if executor.name == 'sh' and targets and _traits(executor.test):
             before = set(_get_files(tmp_path))
             output = await run(shell, executor.test, {trait: 'any' for trait in _traits(executor.test)}, LANGUAGES[0])
-            assert 'file/value>' in output
+            assert 'file/value' in output + (tmp_path / ERRORS).read_text(), 'The command has not come to the second path.'
             reported = {relationship.source.value: relationship.target for relationship in (await _parse(executor, None, output)).relationships}
             second = reported.pop('file/value', None)
             assert not second or not second.trait.endswith('.hash'), executor.test

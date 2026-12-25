@@ -11,7 +11,7 @@
       sh: &cmd
         command: |
           url=${0+#{remote.suspicious.url}};
-          if ! test -f hosts_backup; then cp /etc/hosts hosts_backup; fi;
+          if ! test -f hosts_backup; then cp /etc/hosts hosts_backup || rm -f hosts_backup; fi;
           printf '127.0.0.1    %s\n' "$url" >> /etc/hosts;
         cleanup: |
           backup=hosts_backup;
@@ -27,7 +27,10 @@
     windows:
       psh:
         command: |
-          if (-not (Test-Path -Path .\hosts_backup)) { Copy-Item -Path c:\windows\system32\drivers\etc\hosts -Destination .\hosts_backup; };
+          if (-not (Test-Path -Path .\hosts_backup)) {
+            Copy-Item -Path c:\windows\system32\drivers\etc\hosts -Destination .\hosts_backup;
+            if (-not $?) { Remove-Item .\hosts_backup -Force -EA silentlycontinue; };
+          };
           Add-Content c:\windows\system32\drivers\etc\hosts "127.0.0.1`t#{remote.suspicious.url}";
         cleanup: |
           $backup = ".\hosts_backup";

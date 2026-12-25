@@ -19,7 +19,7 @@
             };
             $randname = -join (( 0x41..0x5A) + ( 0x61..0x7A) | Get-Random -Count 13 | % {[char]$_});
             Copy-Item $file -Destination "C:\Users\Public\sensitive_file_backups\$randname";
-            $output = "$($output)$($file)>$($randname)`n"
+            if ($?) { $output = "$($output)$($file)>$($randname)`n" };
           };
           $output
         parsers:
