@@ -37,7 +37,7 @@ from app.service.rest_svc import RestService
 from app.utility.base_planning_svc import BasePlanningService
 from app.utility.base_service import BaseService
 from app.utility.base_world import BaseWorld
-from plugins.response.app.agent_values import FORMS, PROCESS_GUID, TEXT, WHOLE_NUMBER, get_traits_from_user, has_form
+from plugins.response.app.agent_values import FORMS, HASH_OR_BACKUP, PROCESS_GUID, TEXT, WHOLE_NUMBER, get_traits_from_user, has_form
 from plugins.response.app.requirements.base_requirement import BaseRequirement
 from plugins.response.app.response_svc import ResponseService
 
@@ -186,7 +186,7 @@ async def test_each_value_stays_at_its_place(places):
                 if [(opened, _get_word(built, start)) for opened, start in found] + [after[-1][0]] != expected:
                     wrong.add((place.ability_id, place.name, place.trait, character))
     assert not wrong, HOW
-    assert checked >= 500, checked
+    assert checked >= 380, checked
 
 
 async def test_a_powershell_command_only_uses_what_takes_a_text_as_it_is(places):
@@ -332,7 +332,7 @@ async def test_the_forms_are_those_of_values_in_commands(places):
 
 
 def test_a_number_or_an_id_has_no_other_character():
-    for trait, others in [(trait, {WHOLE_NUMBER: '', PROCESS_GUID: '+/-_='}[form]) for trait, form in FORMS.items() if form is not TEXT]:
+    for trait, others in [(trait, {WHOLE_NUMBER: '', PROCESS_GUID: '+/-_=', HASH_OR_BACKUP: ''}[form]) for trait, form in FORMS.items() if form is not TEXT]:
         assert has_form(trait, '42') and has_form(trait, 42)
         for value in ('', None, 4.2, [42], '\u0664\u0662', '4' * 1000):
             assert not has_form(trait, value), (trait, value)
@@ -374,7 +374,7 @@ async def _parse(executor, value, output=None):
     link = Link(command='', paw='bluepaw', ability=MagicMock(ability_id='any'), executor=executor, status=0)
     link.used = [Fact(trait, 'given') for trait in dict.fromkeys(_traits(executor.command))]
     for parser in executor.parsers:
-        await link.parse(None, BaseWorld.encode_string(output or OUTPUTS[parser.module](value)))
+        await link.parse(None, BaseWorld.encode_string(OUTPUTS[parser.module](value) if output is None else output))
     return link
 
 
@@ -399,6 +399,22 @@ async def test_the_parsers_find_only_values_with_their_form(executors, monkeypat
                 assert not [(fact.trait, fact.value) for fact in link.facts + link.used if fact.value != 'given' and not has_form(fact.trait, fact.value)], ability_id
                 assert {fact.trait for fact in link.used if fact.value == 'given'} == set(_traits(executor.command))
     assert parsed == PARSERS
+
+
+async def test_a_parser_takes_a_text_as_it_is_or_leaves_it_out(executors):
+    """On each line of a report. Core cuts the white space at the ends of a value before it goes into a command, and what is left can be
+    the name of something else. A carriage return is not tried, because it can belong to the end of the line."""
+    checked = 0
+    for ability_id, executor in executors:
+        for parser in executor.parsers:
+            for config in parser.parserconfigs if parser.module in PARSERS else ():
+                for space, line in itertools.product(set(WHITE_SPACE) - {'\r'}, range(3) if FORMS.get(config.source) is TEXT else ()):
+                    texts = ['first', 'second', 'third']
+                    texts[line:line] = [space + 'a', 'a' + space]
+                    link = await _parse(executor, None, '\n'.join(OUTPUTS[parser.module](text) for text in texts))
+                    assert {fact.value for fact in link.facts if fact.trait == config.source} == {'first', 'second', 'third'}, (ability_id, space)
+                    checked += 1
+    assert checked >= 1000, checked
 
 
 async def test_the_log_says_that_a_parser_left_something_out(executors, caplog):
@@ -534,8 +550,10 @@ async def test_a_command_changes_nothing_when_what_a_value_names_is_not_there(pl
 
 
 # What a name can have in it. A report has one line for each name and > after it, and TEXT says which quotes no name has.
-NAMES = ['two words', 'two  words', 'a\\tb', 'a\\nb', 'a\\101b', 'a\\b', 'ab', 'a*b', 'a?b', 'a[1]b', 'a1b', '-n', '-',
-         ''.join('%sn' % character for character in ODD if character not in '/>\n' and TEXT.fullmatch(character))]
+NAMES = ['two words', 'two  words', 'a\\tb', 'a\\nb', 'a\\101b', 'a\\b', 'ab', 'a*b', 'a?b', 'a[1]b', 'a1b', '-n', '-', 'two', ' two',
+         ''.join('%sn' % character for character in ODD if character not in '/>\n' and TEXT.fullmatch('a%sb' % character))]
+# Names that a report cannot have. A part of each is the name of something else.
+LEFT_OUT = ['two%s' % more for more in (*WHITE_SPACE, '\n', '\nwords', '>', '>words', '\u201d')]
 
 
 def _get_content(path):
@@ -546,7 +564,8 @@ def _get_content(path):
 @pytest.mark.parametrize('shell', SHELLS)
 async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, run, tmp_path, shell, kind):
     """Every ability that reports a hash or a backup, for each path that a user gives, in which * is any text, or for the files that
-    it finds itself. Then the abilities that take what it has reported, also with the name as it is in the folder of the agent."""
+    it finds itself. Then the abilities that take what it has reported, also with the name as it is in the folder of the agent.
+    What stands in LEFT_OUT is not reported, and nothing else is reported or changed in its place."""
     path_trait, hash_trait = '%s.sensitive.path' % kind, '%s.sensitive.hash' % kind
     here = [executor for _, executor in executors if executor.platform == PLATFORM and executor.name == 'sh']
     reports = [(executor, config.target) for executor in here for parser in executor.parsers if parser.module in PARSERS
@@ -554,16 +573,16 @@ async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, 
     takes = {target: next(executor.test for executor in here if set(_traits(executor.test)) == {path_trait, target}) for _, target in reports}
     backup_trait, = set(takes) - {hash_trait}
     folder, homes = tmp_path / 'work', [tmp_path / name for name in ('home/someone', 'root', 'Users/someone', 'var/root')]
-    things, other = [folder / name for name in NAMES], folder / 'other'
     for path in homes:
         path.mkdir(parents=True)
+    things, other = [folder / name for name in NAMES + LEFT_OUT], folder / 'other'
     for thing in things:
         if kind == 'file':
-            thing.write_text(thing.name)
+            thing.write_text(str(thing))
         else:
-            thing.mkdir()
+            thing.mkdir(exist_ok=True)  # macOS takes some kinds of white space for the same
             if thing != things[0]:  # one directory is empty
-                (thing / 'two words').write_text(thing.name)
+                (thing / 'two words').write_text(str(thing))
     other.mkdir() if kind == 'file' else other.write_text('')
     contents = [_get_content(thing) for thing in things]
 
@@ -573,8 +592,8 @@ async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, 
             output = await run(shell, executor.test, {path_trait: folder / (given or '')})
             pairs = [(relationship.source.value, relationship.target.value) for relationship in (await _parse(executor, None, output)).relationships]
             if given:
-                named = re.compile('.*'.join(re.escape(part) for part in given.split('*')), re.DOTALL)
-                expected = [thing for thing in things if named.fullmatch(thing.name)]
+                named = re.compile('[^/]*'.join(re.escape(part) for part in given.split('*')))
+                expected = [folder / name for name in NAMES if named.fullmatch(name)]
             else:
                 expected = [path for top in (*homes, tmp_path / 'etc') for path in top.rglob('*')]
             assert sorted(path for path, _ in pairs) == sorted(map(str, expected)) != [], (given, executor.test)
@@ -582,14 +601,14 @@ async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, 
     assert set(found[hash_trait]) == set(found[backup_trait]) and len(found[hash_trait]) >= len(NAMES)
 
     for path, known in found[hash_trait].items():
-        before, names = _get_content(pathlib.Path(path)), (path, os.path.relpath(path, folder))
-        for name in names:
-            assert not await run(shell, takes[hash_trait], {path_trait: name, hash_trait: known}), name
-        for name in names:
+        before, ways = _get_content(pathlib.Path(path)), [way for way in (path, path.removeprefix('%s/' % folder)) if TEXT.fullmatch(way)]
+        for way in ways:
+            assert not await run(shell, takes[hash_trait], {path_trait: way, hash_trait: known}), way
+        for way in ways:
             pathlib.Path(path, *(['new'] if kind == 'directory' else [])).write_text('other')
-            assert await run(shell, takes[hash_trait], {path_trait: name, hash_trait: known}) == name + '\n'
-            await run(shell, takes[backup_trait], {path_trait: name, backup_trait: found[backup_trait][path]})
-            assert _get_content(pathlib.Path(path)) == before, name
+            assert await run(shell, takes[hash_trait], {path_trait: way, hash_trait: known}) == way + '\n'
+            await run(shell, takes[backup_trait], {path_trait: way, backup_trait: found[backup_trait][path]})
+            assert _get_content(pathlib.Path(path)) == before, way
 
     for executor, target in reports:
         await run(shell, executor.test, {path_trait: folder / '*'})

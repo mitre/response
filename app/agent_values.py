@@ -11,7 +11,8 @@ Any other text goes into a command like this, and tests/test_response_agent_valu
 - PowerShell: "#{trait}" as an argument.
 
 A command for sh prints a text with printf, because some shells read a backslash in what echo prints. In a path that a user gives,
-only * has a meaning: it is any text. The ability "Hash Sensitive Files" shows how a command finds what is there.
+only * has a meaning: it is any text. The ability "Hash Sensitive Files" shows how a command finds what is there. It leaves out a
+name with a line break, because a report has one line for each name.
 """
 import logging
 import re
@@ -21,16 +22,18 @@ from plugins.response.app.requirements import source_fact
 
 WHOLE_NUMBER = re.compile(r'[0-9]{1,20}')  # one of 64 bits has at most 20 digits
 PROCESS_GUID = re.compile(r'[0-9A-Za-z+/_-]{1,128}={0,2}')  # the GUID of Sysmon, or the Base64 text that others write into Elasticsearch
-# Without typographic quotes, because PowerShell reads them like other quotes. A parser does not know the platform of the agent.
-TEXT = re.compile('[^\u201c-\u201e]+')
+HASH_OR_BACKUP = re.compile(r'[0-9A-Za-z]{1,128}(\.[a-z]+)*')  # a hash, or what a command calls a backup, with the end of a packed file
+# Without typographic quotes, because PowerShell reads them like other quotes. A parser does not know the platform of the agent. And
+# without white space at its ends, because core leaves that out, and the rest can be the name of something else.
+TEXT = re.compile(r'(?!\s)[^\u201c-\u201e]+(?<!\s)')
 PROCESS_ID_TRAIT = 'host.process.id'
 TIME_RANGE_TRAIT = 'sysmon.time.range'
 FORMS = {
     **dict.fromkeys((PROCESS_ID_TRAIT, 'host.process.childid', 'host.pid.unauthorized', 'host.port.unauthorized', 'remote.port.unauthorized',
                      TIME_RANGE_TRAIT), WHOLE_NUMBER),
     **dict.fromkeys(('host.process.guid', 'host.process.parentguid', 'investigate.process.guid', 'investigate.process.parent_guid'), PROCESS_GUID),
-    **dict.fromkeys(('directory.sensitive.backup', 'directory.sensitive.hash', 'directory.sensitive.path', 'file.backup.name', 'file.malicious.hash',
-                     'file.search.directory', 'file.sensitive.hash', 'file.sensitive.path', 'host.malicious.file', 'host.new.schtask',
+    **dict.fromkeys(('directory.sensitive.backup', 'directory.sensitive.hash', 'file.backup.name', 'file.malicious.hash', 'file.sensitive.hash'), HASH_OR_BACKUP),
+    **dict.fromkeys(('directory.sensitive.path', 'file.search.directory', 'file.sensitive.path', 'host.malicious.file', 'host.new.schtask',
                      'remote.suspicious.url'), TEXT),
 }
 
@@ -41,9 +44,14 @@ def get_traits_from_user(ability):
     return {match['source'] for requirement in ability.requirements if requirement.module == source_fact.__name__ for match in requirement.relationship_match}
 
 
+def cut(trait, value):
+    """The value without the white space at its ends. A text stays as it is, so that has_form does not take it for another one."""
+    return value if FORMS.get(trait) is TEXT else value.strip()
+
+
 def has_form(trait, value):
-    """True if the value has the form of its trait, or if the trait has none. Core leaves out the space around a value."""
-    return trait not in FORMS or value is not None and bool(FORMS[trait].fullmatch(str(value).strip()))
+    """True if the value has the form of its trait, or if the trait has none."""
+    return trait not in FORMS or value is not None and bool(FORMS[trait].fullmatch(cut(trait, str(value))))
 
 
 def only_with_form(parse):

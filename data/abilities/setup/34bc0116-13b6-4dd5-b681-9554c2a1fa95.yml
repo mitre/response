@@ -13,7 +13,7 @@
           mkdir -p /tmp/sensitive_file_backups;
           path=${0+#{file.sensitive.path}};
           IFS='';
-          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type f 2>/dev/null | while read -r file; do
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type f ! -path "$(printf '*\n*')" 2>/dev/null | while read -r file; do
             randname=$(head /dev/urandom | tr -dc A-Za-z0-9 | head -c 13);
             cp -- "$file" /tmp/sensitive_file_backups/$randname;
             printf '%s>%s\n' "$file" "$randname";
@@ -31,7 +31,7 @@
           mkdir -p /tmp/sensitive_file_backups;
           path=${0+#{file.sensitive.path}};
           IFS='';
-          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type f 2>/dev/null | while read -r file; do
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type f ! -path "$(printf '*\n*')" 2>/dev/null | while read -r file; do
             randname=$(head /dev/urandom | LC_ALL=C tr -dc A-Za-z0-9 | head -c 13);
             cp -- "$file" /tmp/sensitive_file_backups/$randname;
             printf '%s>%s\n' "$file" "$randname";

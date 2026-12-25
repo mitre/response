@@ -13,7 +13,7 @@
           mkdir -p /tmp/sensitive_file_backups;
           path=${0+#{directory.sensitive.path}};
           IFS='';
-          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d 2>/dev/null | while read -r directory; do
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d ! -path "$(printf '*\n*')" 2>/dev/null | while read -r directory; do
             if [ -z "$(ls -A -- "$directory")" ]; then
               touch -- "$directory/.bak";
             fi;
@@ -30,7 +30,7 @@
           rm -rf /tmp/sensitive_file_backups;
           path=${0+#{directory.sensitive.path}};
           IFS='';
-          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d 2>/dev/null | while read -r directory; do
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d ! -path "$(printf '*\n*')" 2>/dev/null | while read -r directory; do
             rm -f -- "$directory/.bak";
           done
     darwin:
@@ -39,7 +39,7 @@
           mkdir -p /tmp/sensitive_file_backups;
           path=${0+#{directory.sensitive.path}};
           IFS='';
-          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d 2>/dev/null | while read -r directory; do
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d ! -path "$(printf '*\n*')" 2>/dev/null | while read -r directory; do
             if [ -z "$(ls -A -- "$directory")" ]; then
               touch -- "$directory/.bak";
             fi;
@@ -56,7 +56,7 @@
           rm -rf /tmp/sensitive_file_backups;
           path=${0+#{directory.sensitive.path}};
           IFS='';
-          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d 2>/dev/null | while read -r directory; do
+          find $(printf '%s\n' "$path" | sed 's/[[?]/[&]/g;s/\\/[&&]/g') -maxdepth 0 -type d ! -path "$(printf '*\n*')" 2>/dev/null | while read -r directory; do
             rm -f -- "$directory/.bak";
           done
     windows:
