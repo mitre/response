@@ -557,8 +557,8 @@ def _get_files(folder):
 @pytest.mark.parametrize('shell', SHELLS)
 async def test_a_command_changes_nothing_when_what_a_value_names_is_not_there(places, run, tmp_path, shell):
     """Each command for sh with a path or a user from a report. Once with a path that goes through a file, so that nobody can go there,
-    also when mkdir says that it is there. Once with a path that is there, when nothing else is, for example the backup. No user has a
-    crontab."""
+    also when mkdir says that it is there. Once with a path that is there, when nothing else is, for example the backup, and once when only
+    the end of the backup is missing. A command that takes only a path has all that it needs then. No user has a crontab."""
     _write_program(tmp_path / AGENT / 'programs' / 'mkdir', '#!/bin/sh\n')
     backups = pathlib.Path(_move(' /tmp/sensitive_file_backups/', tmp_path).strip())
     (tmp_path / 'work' / 'file').write_text('')
@@ -566,11 +566,14 @@ async def test_a_command_changes_nothing_when_what_a_value_names_is_not_there(pl
     (tmp_path / 'work' / 'directory' / 'inside').write_text('')
     (tmp_path / AGENT / 'saved').write_text('')
     subprocess.run(['tar', '-czf', str(backups / 'value'), 'saved'], cwd=tmp_path / AGENT, check=True)
+    (backups / 'cut-off').write_bytes((backups / 'value').read_bytes()[:-1])
     commands = {place.command for place in places if place.name == 'sh' and (place.trait.endswith('.path') or place.trait == 'host.user.name')}
     for command in commands:
         traits = set(_traits(command))
-        for values in ({trait: 'file/value' if trait.endswith('.path') else 'value' for trait in traits},
-                       {trait: trait.split('.')[0] if trait.endswith('.path') else 'gone' for trait in traits}):
+        there = {trait: trait.split('.')[0] for trait in traits if trait.endswith('.path')}
+        others = ['gone', 'cut-off'] if 'directory' in there.values() else ['gone']  # the backup of a file is a copy, which does not show its end
+        for values in ({trait: 'file/value' if trait in there else 'value' for trait in traits},
+                       *({**dict.fromkeys(traits, other), **there} for other in others if traits - set(there))):
             before = _get_files(tmp_path)
             await run(shell, command, values)
             assert _get_files(tmp_path) == before, (command, values)
