@@ -5,6 +5,7 @@ Run from the caldera root, e.g. ``python -m pytest plugins/response/tests``.
 import base64
 import copy
 import glob
+import itertools
 import json
 import os
 import re
@@ -20,21 +21,27 @@ import pytest
 from app.objects.c_adversary import Adversary
 from app.objects.c_agent import Agent
 from app.objects.c_obfuscator import Obfuscator
+from app.objects.c_operation import Operation
+from app.objects.c_planner import Planner
+from app.objects.c_source import Source
 from app.objects.secondclass.c_fact import Fact, escape_ref
 from app.objects.secondclass.c_link import Link
+from app.objects.secondclass.c_relationship import Relationship
 from app.service.data_svc import DataService
 from app.service.knowledge_svc import KnowledgeService
+from app.service.planning_svc import PlanningService
 from app.service.rest_svc import RestService
 from app.utility.base_planning_svc import BasePlanningService
 from app.utility.base_service import BaseService
 from app.utility.base_world import BaseWorld
 from plugins.response.app.agent_values import FORMS, PROCESS_GUID, TEXT, WHOLE_NUMBER, get_traits_from_user, has_form
+from plugins.response.app.requirements.base_requirement import BaseRequirement
 from plugins.response.app.response_svc import ResponseService
 
 PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 ABILITY_FILES = glob.glob(os.path.join(PLUGIN_DIR, 'data', 'abilities', '**', '*.yml'), recursive=True)
-PARSERS = {'plugins.response.app.parsers.' + os.path.splitext(os.path.basename(path))[0]
-           for path in glob.glob(os.path.join(PLUGIN_DIR, 'app', 'parsers', '*.py'))}
+PARSERS, REQUIREMENTS = ({'plugins.response.app.%s.%s' % (kind, os.path.splitext(os.path.basename(path))[0])
+                          for path in glob.glob(os.path.join(PLUGIN_DIR, 'app', kind, '*.py'))} for kind in ('parsers', 'requirements'))
 FIND_CRON_JOBS, REMOVE_CRON_JOB = 'ee54384f-cfbc-4228-9dc1-cc5632307afb', '32e563bb-ba06-4bcc-b817-fc2c434c0b66'
 VARIABLE = BasePlanningService.re_variable
 HOW = 'The top of app/agent_values.py says how a value goes into a command.'
@@ -378,3 +385,30 @@ async def test_a_cron_job_is_removed_whatever_its_text(services, executors, tmp_
         link, = await services['rest_svc'].task_agent_with_ability(agent.paw, REMOVE_CRON_JOB, 'plain-text', facts)
         result = subprocess.run(['sh', '-c', BaseWorld.decode_bytes(link.command)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
         assert saved.read_text().splitlines() == [other for other in jobs if other != job], (job, result.stderr)
+
+
+async def test_an_operation_asks_every_requirement_of_the_plugin(services):
+    """Each requirement by itself, for every ability that has it. What the user gave in the fact source, with the relationship that
+    the requirement asks for, goes into the command. What only an agent has reported does not."""
+    data_svc, knowledge_svc, planning_svc, asked, checked = services['data_svc'], services['knowledge_svc'], PlanningService(), set(), 0
+    for ability in await data_svc.locate('abilities'):
+        for requirement, executor in itertools.product(ability.requirements, ability.executors):
+            if requirement.module not in REQUIREMENTS:
+                continue
+            checked += 1
+            given, reported = '1%d' % checked, '2%d' % checked
+            traits, others = set(_traits(executor.test)), [other.module for other in ability.requirements if other is not requirement]
+            agent = Agent(paw='bluepaw', group='blue', platform=executor.platform, executors=[executor.name], privilege='Elevated')
+            operation = Operation(name='any', agents=[agent], adversary=Adversary(), planner=Planner(ignore_enforcement_modules=others),
+                                  source=Source(name='any', facts=[Fact(trait, given) for trait in traits]))
+            for trait in traits:
+                await knowledge_svc.add_fact(Fact(trait, reported, source=operation.id))
+            for match in requirement.relationship_match:
+                await knowledge_svc.add_relationship(Relationship(Fact(match['source'], given), match.get('edge'), Fact(match.get('target'), given),
+                                                                  origin=operation.id))
+            links = await planning_svc.generate_and_trim_links(agent, operation, [ability])
+            sources = {match['source'] for match in requirement.relationship_match}
+            assert {fact.value for link in links for fact in link.used if fact.trait in sources} == {given}, (ability.ability_id, requirement.module)
+            asked.add(requirement.module)
+    assert asked == REQUIREMENTS - {BaseRequirement.__module__}
+    assert checked >= 22, checked
