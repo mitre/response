@@ -11,15 +11,26 @@
       sh: &cmd
         command: |
           backup=${0+#{file.backup.name}};
+          backup="/tmp/sensitive_file_backups/$backup";
           filepath=${0+#{file.sensitive.path}};
-          cp -f -- "/tmp/sensitive_file_backups/$backup" "$filepath"
+          if [ -s "$backup" ]; then
+            cp -f -- "$backup" "$filepath";
+          else
+            printf 'Nothing was changed, because the backup %s is missing or empty.\n' "$backup" >&2;
+            false;
+          fi
     darwin:
       sh:
         *cmd
     windows:
       psh:
         command: |
-          Copy-Item "C:\Users\Public\sensitive_file_backups\#{file.backup.name}" -Destination "#{file.sensitive.path}" -Force
+          $backup = "C:\Users\Public\sensitive_file_backups\#{file.backup.name}";
+          if (-not (Get-Item -LiteralPath $backup -Force -EA silentlycontinue).Length) {
+            echo "Nothing was changed, because the backup $backup is missing or empty.";
+            exit 1;
+          };
+          Copy-Item $backup -Destination "#{file.sensitive.path}" -Force
   requirements:
     - plugins.response.app.requirements.has_property:
         - source: file.sensitive.path

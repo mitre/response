@@ -11,21 +11,32 @@
       sh: &cmd
         command: |
           backup=${0+#{directory.sensitive.backup}};
+          backup="/tmp/sensitive_file_backups/$backup";
           directory=${0+#{directory.sensitive.path}};
-          tar -tzf "/tmp/sensitive_file_backups/$backup" > /dev/null && mkdir -p -- "$directory" && {
-            rm -r -- "$directory"/*;
-            cd -P -- "$directory/" && tar -xzf "/tmp/sensitive_file_backups/$backup";
-          }
+          if [ -s "$backup" ]; then
+            tar -tzf "$backup" > /dev/null && mkdir -p -- "$directory" && {
+              rm -r -- "$directory"/*;
+              cd -P -- "$directory/" && tar -xzf "$backup";
+            };
+          else
+            printf 'Nothing was changed, because the backup %s is missing or empty.\n' "$backup" >&2;
+            false;
+          fi
     darwin:
       sh:
         *cmd
     windows:
       psh:
         command: |
+          $backup = "C:\Users\Public\sensitive_file_backups\#{directory.sensitive.backup}";
+          if (-not (Get-Item -LiteralPath $backup -Force -EA silentlycontinue).Length) {
+            echo "Nothing was changed, because the backup $backup is missing or empty.";
+            exit 1;
+          };
           $directory = "#{directory.sensitive.path}";
           New-Item -ItemType Directory -Force -Path $directory | Out-Null;
           Remove-Item -Path "$($directory)\*" -Recurse -EA silentlycontinue;
-          Expand-Archive -LiteralPath "C:\Users\Public\sensitive_file_backups\#{directory.sensitive.backup}" -DestinationPath "$($directory)\";
+          Expand-Archive -LiteralPath $backup -DestinationPath "$($directory)\";
   requirements:
     - plugins.response.app.requirements.has_property:
         - source: directory.sensitive.path

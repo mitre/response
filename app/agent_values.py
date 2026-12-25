@@ -14,6 +14,9 @@ Any other text goes into a command like this, and tests/test_response_agent_valu
 A command for sh prints a text with printf, because some shells read a backslash in what echo prints. In a path that a user gives,
 only * has a meaning: it is any text. The ability "Hash Sensitive Files" shows how a command finds what is there. It leaves out a
 name with a line break, because a report has one line for each name.
+
+A command that puts a backup back looks first whether the file is there and has a size. If not, it changes nothing, says so in one
+line and fails: tar on macOS takes an empty file for an archive with nothing in it, and an empty file is what a full disk leaves.
 """
 import logging
 import re

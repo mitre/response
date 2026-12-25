@@ -14,7 +14,13 @@
           if ! test -f hosts_backup; then cp /etc/hosts hosts_backup; fi;
           printf '127.0.0.1    %s\n' "$url" >> /etc/hosts;
         cleanup: |
-          mv -f hosts_backup /etc/hosts
+          backup=hosts_backup;
+          if [ -s "$backup" ]; then
+            mv -f "$backup" /etc/hosts;
+          else
+            printf 'Nothing was changed, because the backup %s is missing or empty.\n' "$backup" >&2;
+            false;
+          fi
     darwin:
       sh:
         *cmd
@@ -24,4 +30,9 @@
           if (-not (Test-Path -Path .\hosts_backup)) { Copy-Item -Path c:\windows\system32\drivers\etc\hosts -Destination .\hosts_backup; };
           Add-Content c:\windows\system32\drivers\etc\hosts "127.0.0.1`t#{remote.suspicious.url}";
         cleanup: |
-          Move-Item -Path .\hosts_backup -Destination c:\windows\system32\drivers\etc\hosts -Force
+          $backup = ".\hosts_backup";
+          if (-not (Get-Item -LiteralPath $backup -Force -EA silentlycontinue).Length) {
+            echo "Nothing was changed, because the backup $backup is missing or empty.";
+            exit 1;
+          };
+          Move-Item -Path $backup -Destination c:\windows\system32\drivers\etc\hosts -Force

@@ -47,6 +47,7 @@ PARSERS, REQUIREMENTS = ({'plugins.response.app.%s.%s' % (kind, os.path.splitext
                           for path in glob.glob(os.path.join(PLUGIN_DIR, 'app', kind, '*.py'))} for kind in ('parsers', 'requirements'))
 KNOW_CRON_JOBS, FIND_CRON_JOBS = 'ba907d7a-b334-47e7-b652-4e481b5aa534', 'ee54384f-cfbc-4228-9dc1-cc5632307afb'
 REMOVE_CRON_JOB = '32e563bb-ba06-4bcc-b817-fc2c434c0b66'
+BACKUPS = '/tmp/sensitive_file_backups/'  # where the commands for sh keep the backups that they report
 EARLIER_LIST = '/tmp/baseline_cronjobs_list.txt'  # where earlier versions kept the known cron jobs
 VARIABLE = BasePlanningService.re_variable
 HOW = 'The top of app/agent_values.py says how a value goes into a command.'
@@ -64,12 +65,14 @@ ODD = string.punctuation + string.whitespace + ''.join(quote for quote in QUOTES
 END = 'ENDOFVALUE'
 # What a PowerShell command with a reported text may use. The code does not tell this.
 TAKES_TEXT = {'if', 'else', 'foreach', 'echo', 'Add-Content', 'Compress-Archive', 'Copy-Item', 'Expand-Archive', 'Get-ChildItem', 'Get-FileHash',
-              'New-Item', 'Out-Null', 'Remove-Item', 'Test-Path', 'Unregister-ScheduledTask', 'Where-Object'}
+              'Get-Item', 'New-Item', 'Out-Null', 'Remove-Item', 'Test-Path', 'Unregister-ScheduledTask', 'Where-Object', 'exit'}
 # The programs that a command for sh with a reported text may start. The first take the text as an argument, also one that is only -,
 # the others only do something else, because they read more than a text in it. The code does not tell this.
 TAKES_ARGUMENT, OTHER_PROGRAMS = {'cp', 'crontab', 'mkdir', 'rm', 'tar'}, {'awk', 'cut', 'gzip', 'sha256sum', 'shasum'}
 # The options with which a program takes the next argument as it is, also one that begins with -. The code does not tell this.
 TAKES_VALUE = {('crontab', '-u')}
+# How a command starts to put a file or a directory in a place. The code does not tell this.
+PUTS = re.compile(r'\b(cp|mv|tar -x\w*|Copy-Item|Move-Item|Expand-Archive)\b')
 SHELLS = [name for name in ('sh', 'bash', 'dash') if shutil.which(name)]
 PLATFORM = 'darwin' if sys.platform == 'darwin' else 'linux'
 # What a command prints so that the parser finds this value at each place where it looks for one. The code does not tell this.
@@ -242,7 +245,7 @@ def _move(command, folder):
 async def _run(shell, command, values, kind, folder):
     """What a command does in a real shell when its values name a file, a directory or nothing: the programs that it starts with
     their arguments, the files that it leaves, its output and its errors. The programs are stand-ins, and the folders of the
-    system are folders of the test."""
+    system are folders of the test. Each backup is there."""
     programs, calls, system, work = folders = [folder / name for name in ('programs', 'calls', 'system', 'work')]
     for path in folders:
         path.mkdir(parents=True)
@@ -251,7 +254,9 @@ async def _run(shell, command, values, kind, folder):
         (programs / word).symlink_to(shutil.which(word) if word in SHELLS else folder / 'stand-in')
 
     built = await _build(_move(command, system), values, 'sh')
-    for value in values.values():
+    for trait, value in values.items():
+        if FORMS.get(trait) is HASH_OR_BACKUP:
+            (_get_backups(system) / value).write_text('backup')
         path = work / value
         if kind == 'directory':
             path.mkdir(parents=True)
@@ -274,7 +279,7 @@ async def test_a_command_for_sh_does_the_same_with_every_value(places, tmp_path,
     """Once with a plain word for each value, once with a value that has every odd character, each with an n after it: some shells
     print \\n as a new line, once with a value that looks like an option, and once with only -, which has a meaning of its own for some
     commands. Only the value itself is another one."""
-    commands, used = {}, set()
+    commands, used, takes_argument = {}, set(), set()
     for place in places:
         rest = ''.join('%sn' % character for character in ODD if has_form(place.trait, 'x%sn' % character))
         if place.name == 'sh' and (rest or place.trait not in FORMS):
@@ -293,12 +298,14 @@ async def test_a_command_for_sh_does_the_same_with_every_value(places, tmp_path,
             assert sorted(await _run(shell, command, {**plain, **others, **numbers}, kind, tmp_path / ('%d-%s' % (number, name)))) == sorted(expected), HOW
         started = [(re.match('program ([^< ]*)', effect).group(1), re.findall('<(.*?)>', effect)) for effect in effects if effect.startswith('program ')]
         assert {name for name, _ in started} <= TAKES_ARGUMENT | OTHER_PROGRAMS, NEW_PROGRAM % command
-        assert {name for name, arguments in started if 'value' in ''.join(arguments)} <= TAKES_ARGUMENT, NEW_PROGRAM % command
+        takes_argument |= {name for name, arguments in started if 'value' in ''.join(arguments)}
+        assert takes_argument <= TAKES_ARGUMENT, NEW_PROGRAM % command
         before = [(name, arguments[:index]) for name, arguments in started for index, argument in enumerate(arguments) if argument.startswith('value')]
         used |= {(name, *others[-1:]) for name, others in before if '--' not in others}
         used |= {(name, argument) for name, arguments in started for argument in arguments if argument.startswith('-') and 'value' in argument}
     assert used <= TAKES_VALUE, 'A value can begin with -. Put -- before it, or add the option before it to the list at the top of this file. Keep it apart from the option.'
     assert not TAKES_VALUE - used, 'No command uses these any more.'
+    assert takes_argument == TAKES_ARGUMENT, 'No command came to the others.'
     assert len(commands) >= 8 and SHELLS, len(commands)
     assert not [name for name in TAKES_ARGUMENT | OTHER_PROGRAMS if not re.search(r'\b%s\b' % name, ' '.join(commands))], 'No command starts these any more.'
 
@@ -461,7 +468,8 @@ async def test_the_log_says_that_a_parser_left_something_out(executors, caplog):
     assert 'forty-two!' not in caplog.text
 
 
-AGENT, ERRORS = 'agent', 'agent/errors'  # in the folder of a test: what the agent has itself, and there the errors of its last command
+# In the folder of a test: what the agent has itself, and there the errors of its last command and the exit code.
+AGENT, ERRORS, EXIT_CODE = 'agent', 'agent/errors', 'agent/exit_code'
 LANGUAGES = ['C', 'C.UTF-8']  # of the agent, which often has the first if the system has started it
 # What the commands below ask for the users and their jobs: there is one user, whose crontab is a file of the test. rm only takes
 # files of the test, so that a wrong command does no harm.
@@ -478,7 +486,8 @@ esac
 
 @pytest.fixture
 def run(tmp_path):
-    """Run a command in a real shell with the real programs of this machine, and return its output. Its errors are in a file."""
+    """Run a command in a real shell with the real programs of this machine, and return its output. Its errors and its exit code
+    are in files."""
     programs, work = tmp_path / AGENT / 'programs', tmp_path / 'work'
     programs.mkdir(parents=True)
     work.mkdir()
@@ -490,6 +499,7 @@ def run(tmp_path):
         built = await _build(_move(command, tmp_path), dict(values), 'sh')
         result = subprocess.run([shutil.which(shell), '-c', built], cwd=work, env=dict(env, LANG=language), capture_output=True, timeout=60)
         (tmp_path / ERRORS).write_bytes(result.stderr)
+        (tmp_path / EXIT_CODE).write_text(str(result.returncode))
         return result.stdout.decode()
     return _run_command
 
@@ -561,6 +571,10 @@ async def test_the_search_reports_every_new_cron_job_that_is_utf_8(executors, ru
     assert len(expected) >= 100 and len(jobs) - len(expected) >= 1000
 
 
+def _get_backups(folder):
+    return pathlib.Path(_move(' ' + BACKUPS, folder).strip())
+
+
 def _get_files(folder):
     return {path: path.is_file() and path.read_bytes() for path in folder.rglob('*') if path.relative_to(folder).parts[0] != AGENT}
 
@@ -571,7 +585,7 @@ async def test_a_command_changes_nothing_when_what_a_value_names_is_not_there(pl
     also when mkdir says that it is there. Once with a path that is there, when nothing else is, for example the backup, and once when only
     the end of the backup is missing. A command that takes only a path has all that it needs then. No user has a crontab."""
     _write_program(tmp_path / AGENT / 'programs' / 'mkdir', '#!/bin/sh\n')
-    backups = pathlib.Path(_move(' /tmp/sensitive_file_backups/', tmp_path).strip())
+    backups = _get_backups(tmp_path)
     (tmp_path / 'work' / 'file').write_text('')
     (tmp_path / 'work' / 'directory').mkdir()
     (tmp_path / 'work' / 'directory' / 'inside').write_text('')
@@ -589,6 +603,79 @@ async def test_a_command_changes_nothing_when_what_a_value_names_is_not_there(pl
             await run(shell, command, values)
             assert _get_files(tmp_path) == before, (command, values)
     assert len(commands) >= 7, len(commands)
+
+
+def _get_restores(executors, names):
+    """Each command that puts a backup back, with its executor: one that takes a backup from a report, and a clean-up that puts
+    something in a place."""
+    backups = {config.target for _, executor in executors for parser in executor.parsers for config in parser.parserconfigs if config.edge == 'has_backup'}
+    return [(executor, command) for _, executor in executors if executor.name in names for command in (executor.test, *executor.cleanup)
+            if backups & set(_traits(command)) or command in executor.cleanup and PUTS.search(command)]
+
+
+async def _make_backup(run, executor, command, values, folder):
+    """A file with the text before in it that the command puts back, and the backup. A clean-up has what the command before it makes."""
+    if command in executor.cleanup:
+        watched, *others = {pathlib.Path(path) for path in re.findall(r'(?<=\s)%s/[\w/.-]+' % re.escape(str(folder)), _move(executor.test, folder))}
+        assert not others, 'This command uses more than one file. The test has to know which one the clean-up puts back.'
+        watched.write_text('before')
+        files = set(_get_files(folder))
+        await run('sh', executor.test, values)
+        backup, = set(_get_files(folder)) - files
+        return watched, backup
+    (trait, name), = ((trait, value) for trait, value in values.items() if trait.endswith('.path'))
+    path, backup = folder / 'work' / name, _get_backups(folder) / 'value'
+    watched = path if trait.startswith('file') else path / 'inside'
+    watched.parent.mkdir(exist_ok=True)
+    watched.write_text('before')
+    if watched == path:
+        shutil.copy(path, backup)
+    else:
+        subprocess.run(['tar', '-czf', str(backup), '.'], cwd=path, check=True)
+    return watched, backup
+
+
+@pytest.mark.parametrize('platform', ['linux', 'darwin'])
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_backup_that_is_empty_or_missing_is_not_put_back(executors, run, tmp_path, shell, platform):
+    """Each command for sh that puts a backup back, also a clean-up. It changes nothing, it fails, and one line says why. With the
+    whole backup it does its work."""
+    wrong, restores = [], [(executor, command) for executor, command in _get_restores(executors, ['sh']) if executor.platform == platform]
+    for number, (executor, command) in enumerate(restores):
+        values = {trait: 'watched%d' % number if trait.endswith('.path') else 'value' for trait in _traits(executor.test)}
+        watched, backup = await _make_backup(run, executor, command, values, tmp_path)
+        whole = backup.read_bytes()
+        for state in ('empty', 'missing', 'whole'):
+            backup.unlink(missing_ok=True)
+            if state != 'missing':
+                backup.write_bytes(whole if state == 'whole' else b'')
+            watched.parent.mkdir(exist_ok=True)
+            watched.write_text('after')
+            before = _get_files(tmp_path)
+            output = await run(shell, command, values)
+            lines, failed = (output + (tmp_path / ERRORS).read_text()).splitlines(), (tmp_path / EXIT_CODE).read_text() != '0'
+            if state == 'whole':
+                is_right = watched.read_text() == 'before' and not failed and not lines
+            else:
+                is_right = _get_files(tmp_path) == before and failed and len(lines) == 1 and re.search(r'\bbackup\b.*\bis missing or empty\b', lines[0])
+            if not is_right:
+                wrong.append((state, command, watched.exists() and watched.read_text(), failed, lines))
+        backup.unlink(missing_ok=True)
+    assert not wrong
+    assert len(restores) >= 3, len(restores)
+
+
+async def test_a_powershell_command_looks_at_a_backup_before_it_changes_something(executors):
+    """Each command for PowerShell that puts a backup back, also a clean-up. PowerShell is not here to run it, so this asks for one way
+    to write it: the look at the size of the file comes first, and what follows takes the same file."""
+    restores = _get_restores(executors, ['psh', 'pwsh'])
+    for _, command in restores:
+        look = re.match(r'(\$\w+) = "[^"]+";\s*if \(-not \(Get-Item -LiteralPath \1 -Force -EA silentlycontinue\)\.Length\) '
+                        r'\{\s*echo "[^"]*\bbackup \1 is missing or empty\b[^"]*";\s*exit 1;\s*\};', command)
+        assert look, command
+        assert re.search(r'%s [^;|]*%s(?!\w)' % (PUTS.pattern, re.escape(look.group(1))), command[look.end():]), command
+        assert 'backup' not in re.sub(r'%s(?!\w)|#\{.*?\}' % re.escape(look.group(1)), '', command[look.end():]), command
+    assert len(restores) >= 3, len(restores)
 
 
 @pytest.mark.parametrize('shell', SHELLS)
@@ -632,7 +719,8 @@ def _get_content(path):
 async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, run, tmp_path, shell, kind):
     """Every ability that reports a hash or a backup, for each path that a user gives, in which * is any text, or for the files that
     it finds itself. Then the abilities that take what it has reported, also with the name as it is in the folder of the agent.
-    What stands in LEFT_OUT is not reported, and nothing else is reported or changed in its place."""
+    What stands in LEFT_OUT is not reported, and nothing else is reported or changed in its place. A file that was empty stays as it
+    is now, because its backup looks like one that could not be written."""
     path_trait, hash_trait = '%s.sensitive.path' % kind, '%s.sensitive.hash' % kind
     here = [executor for _, executor in executors if executor.platform == PLATFORM and executor.name == 'sh']
     reports = [(executor, config.target) for executor in here for parser in executor.parsers if parser.module in PARSERS
@@ -677,7 +765,7 @@ async def test_what_is_watched_is_found_when_it_changes_and_put_back(executors, 
             pathlib.Path(path, *(['new'] if kind == 'directory' else [])).write_text('other')
             assert await run(shell, takes[hash_trait], {path_trait: way, hash_trait: known}) == way + '\n'
             await run(shell, takes[backup_trait], {path_trait: way, backup_trait: found[backup_trait][path]})
-            assert _get_content(pathlib.Path(path)) == before, way
+            assert _get_content(pathlib.Path(path)) == (before or b'other'), way
 
     for executor, target in reports:
         await run(shell, executor.test, {path_trait: folder / '*'})
