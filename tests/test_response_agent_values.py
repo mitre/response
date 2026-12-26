@@ -81,6 +81,7 @@ END = 'ENDOFVALUE'
 TAKES_TEXT = {'if', 'else', 'foreach', 'while', 'try', 'catch', 'function', 'return', 'echo', 'Add-Content', 'Compress-Archive', 'Copy-Item', 'Expand-Archive',
               'Get-ChildItem', 'Get-FileHash', 'Get-Item', 'Move-Item', 'New-Item', 'Out-Null', 'Remove-Item', 'Rename-Item', 'Test-Path', 'Unregister-ScheduledTask',
               'Where-Object', 'exit'}
+METHODS = {'MoveTo'}  # of a file or a directory
 # The programs that a command for sh with a reported text may start. The first take the text as an argument, also one that is only -,
 # the others only do something else, because they read more than a text in it. The code does not tell this.
 TAKES_ARGUMENT = {'cat', 'cp', 'crontab', 'find', 'ls', 'mkdir', 'mv', 'rm', 'rmdir', 'tar', 'touch'}
@@ -210,12 +211,13 @@ async def test_each_value_stays_at_its_place(places):
 
 
 async def test_a_powershell_command_only_uses_what_takes_a_text_as_it_is(places):
-    """Each command that a reported text stands in. It also calls no method, because the test does not know what that does."""
+    """Each command that a reported text stands in. It also calls no other method, because the test does not
+    know what that does."""
     used = set()
     for command in {place.command for place in places if place.name in ('psh', 'pwsh') and FORMS.get(place.trait, TEXT) in (TEXT, LINE)}:
         words = {_get_word(command, start) for _, start in _read(command, 'psh')} - set(re.findall(r'\bfunction (\w+)', command))
         assert not {word for word in words if re.match(r'[A-Za-z%?&.]', word)} - TAKES_TEXT, NEW_PROGRAM % command
-        assert not re.search(r'(::|\.)\w+\(', command), command
+        assert set(re.findall(r'(?:::|\.)(\w+)\(', command)) <= METHODS, command
         used |= words
     assert not TAKES_TEXT - used, 'No command uses these any more.'
 
@@ -530,10 +532,10 @@ case "${0##*/} $3" in
 esac
 '''
 # A program that changes something, also cat, because the shell has emptied a file for it. Before the one with the number STOP_AT everything
-# that works for the command is killed, or this one only fails.
+# that works for the command is killed, or this one only fails and says so.
 STOPS = '''#!/bin/sh
 printf x >> "$STARTED"
-[ "$(wc -c < "$STARTED")" -ne "$STOP_AT" ] || $HOW
+[ "$(wc -c < "$STARTED")" -ne "$STOP_AT" ] || { echo "${0##*/} has failed" >&2; $HOW; }
 exec %s "$@"
 '''
 CHANGES_SOMETHING = ('cat', 'chmod', 'cp', 'mkdir', 'mv', 'rm', 'rmdir', 'tar', 'touch')
@@ -789,10 +791,10 @@ async def _clean_up(run, executors):
             await run('sh', command, {trait: 'gone' for trait in _traits(command)})
 
 
-def _is_refused(folder, output, only_line=True):
-    """The command has failed, and the last line that it has printed says why nothing was changed."""
+def _is_refused(folder, output):
+    """The command has failed, and the only line that it has printed says why nothing was changed."""
     lines = (output + (folder / ERRORS).read_text()).splitlines()
-    return _get_exit_code(folder) > 0 and lines and re.match('Nothing was changed, because .+', lines[-1]) and (len(lines) == 1 or not only_line)
+    return _get_exit_code(folder) > 0 and len(lines) == 1 and re.match('Nothing was changed, because .+', lines[0])
 
 
 # The states in which a backup cannot be put back. Each changes something and returns another path for the command, or nothing.
@@ -937,7 +939,7 @@ async def test_a_full_disk_takes_nothing_away(executors, run, tmp_path, shell):
         _change(case.thing)
         before = _get_files(tmp_path)
         output = await run(shell, command, case.values, full_at=FULL_AT)
-        assert _get_files(tmp_path) == before and _is_refused(tmp_path, output, False), (command, (tmp_path / ERRORS).read_text())
+        assert _get_files(tmp_path) == before and _is_refused(tmp_path, output), (command, (tmp_path / ERRORS).read_text())
         await _clean_up(run, executors)
         await run(shell, command, case.values)
         assert _get_exit_code(tmp_path) == 0 and _get_contents(case.thing) == case.whole, command
@@ -1038,11 +1040,11 @@ async def test_a_command_says_the_truth_when_a_program_fails(executors, run, tmp
             if is_closed:
                 case.thing.parent.chmod(0o555)
             before, contents = _look_at(case.thing), collections.Counter(_get_contents(case.thing).values())
-            await run('sh', command, case.values, fail_at=fail_at)
+            output = await run('sh', command, case.values, fail_at=fail_at)
             there, line = _get_contents(case.thing), ((tmp_path / ERRORS).read_text().splitlines() or [''])[-1]
             is_done, what = case.whole.items() <= there.items(), (fail_at, line, sorted(there), command)
             if line.startswith('Nothing was changed, because '):
-                assert _get_exit_code(tmp_path) and _look_at(case.thing) == before, what
+                assert _is_refused(tmp_path, output) and _look_at(case.thing) == before, (what, (tmp_path / ERRORS).read_text())
                 said['nothing'] += 1
             elif is_done or not _get_exit_code(tmp_path):
                 assert is_done, what
@@ -1337,12 +1339,12 @@ async def test_a_directory_that_nobody_may_delete_leaves_no_rest(executors, run,
             before = _get_contents(case.thing)
             output = await run(shell, command, case.values)
             assert not (case.thing / LOCK).exists(), (inside, (tmp_path / ERRORS).read_text())
-            assert _get_contents(case.thing) == (before if _is_refused(tmp_path, output, False) else case.whole), inside
+            assert _get_contents(case.thing) == (before if _is_refused(tmp_path, output) else case.whole), inside
         finally:
             subprocess.run(['chmod', '-RN', str(tmp_path / 'work')], check=True)
 
 
-@pytest.mark.parametrize('watched', ['tmp', 'tmp/sensitive_file_backups', 'work/../tmp', 'work/link', 'tmp/'])
+@pytest.mark.parametrize('watched', ['tmp', BACKUPS.strip('/'), KEPT.strip('/'), 'work/../tmp', 'work/link', 'tmp/'])
 @pytest.mark.parametrize('shell', SHELLS)
 async def test_a_directory_with_the_backups_in_it_stays_as_it_is(executors, run, tmp_path, shell, watched):
     """The backup would be put away with the rest of the directory. Also when the command runs once more."""
@@ -1351,6 +1353,8 @@ async def test_a_directory_with_the_backups_in_it_stays_as_it_is(executors, run,
     _write_watched(tmp_path)
     _get_backups(tmp_path).mkdir(parents=True, exist_ok=True)
     (tmp_path / 'work' / 'link').symlink_to(tmp_path / 'tmp')
+    _get_kept(tmp_path).mkdir(mode=0o700)
+    (_get_kept(tmp_path) / 'kept').write_text('before')
     for folder in (tmp_path / 'tmp', _get_backups(tmp_path)):
         (folder / 'inside').write_text('before')
     output = await run(shell, maker.test, {path_trait: tmp_path / 'tmp'})
@@ -1506,39 +1510,55 @@ def _get_missing_step(command, steps):
 # there when it stands in one of these lists. $backup -like and $name -like say what kind of backup it is.
 WAYS_BACK = {
     'a file': [
-        "$there.LinkType -eq 'SymbolicLink')) { stop_here ",
+        '$there = Get-Item -LiteralPath $filepath -Force -EA silentlycontinue; ',
+        "if ($there -and ($there.PSIsContainer -or $there.LinkType -eq 'SymbolicLink')) { stop_here ",
         'Copy-Item -LiteralPath $backup -Destination $new -Force -EA silentlycontinue; if (-not $?) { stop_here ',
         "if ($there -and ", " -notlike '*.whole' -and ", " -notlike '*.empty') { ", 'replaced$number") { ', '$number = $number + 1; }; $saved = ',
         'Copy-Item -LiteralPath $filepath -Destination $saved -Force -EA silentlycontinue; if (-not $?) { stop_here ',
         'Copy-Item -LiteralPath $new -Destination $filepath -Force -EA silentlycontinue; if (-not $?) { echo "Not put back: ', 'exit 1; }; ',
         'Remove-Item -LiteralPath $new -Force'],
     'a directory': [
-        'if ($holds) { stop_here ', '(Get-FileHash -LiteralPath $backup).Hash -ne $matches[1]) { stop_here ', '$links -contains $there.LinkType)) { stop_here ',
-        '$links -contains $_.LinkType }) { stop_here ', 'if (Test-Path -LiteralPath $stage) { stop_here ', 'if (-not $made) { stop_here ',
+        '$there = Get-Item -LiteralPath $directory -Force -EA silentlycontinue; ',
+        '$holds = $there.FullName -eq $backups -or $there.FullName -eq $kept -or (Get-ChildItem -LiteralPath $directory -Recurse -Force -Filter $name -EA silentlycontinue); ',
+        'if ($holds) { stop_here ', '(Get-FileHash -LiteralPath $backup).Hash -ne $matches[1]) { stop_here ',
+        'if ($there -and (-not $there.PSIsContainer -or $links -contains $there.LinkType)) { stop_here ',
+        'if (Get-ChildItem -LiteralPath $directory -Recurse -Force -EA silentlycontinue | Where-Object { $links -contains $_.LinkType }) { stop_here ',
+        'if (Test-Path -LiteralPath $stage) { stop_here ', 'if (-not $made) { stop_here ',
         'if (-not (Test-Path -LiteralPath "$stage\\old")) { undo ',
         'try { Expand-Archive -LiteralPath $backup -DestinationPath "$stage\\new" -ErrorAction Stop; } catch { undo ',
         'if (Test-Path -LiteralPath "$stage\\new\\%s") { undo ' % LOCK_ON_WINDOWS,
         "if ($name -like '*.whole.zip') { foreach ($thing in @(Get-ChildItem -LiteralPath $directory | Where-Object { $_.Name -ne '%s' })) { "
-        'Move-Item -LiteralPath $thing.FullName -Destination "$stage\\old" -EA silentlycontinue -Force; if (-not $?) { undo ' % LOCK_ON_WINDOWS,
+        'if (-not (move_it $thing "$stage\\old\\$($thing.Name)")) { undo ' % LOCK_ON_WINDOWS,
         'ask_if_it_fits "$stage\\new" $directory; put_back "$stage\\new" $directory "$stage\\old"; Remove-Item -LiteralPath $stage -Recurse'],
 }
 FUNCTIONS_FOR_A_DIRECTORY = [
+    'function move_it($thing, $to) { try { $thing.MoveTo($to); return $true; } catch { return $false; }; }; ',
     'function move_back { foreach ($thing in @(Get-ChildItem -LiteralPath "$stage\\old" -Force -EA silentlycontinue)) { '
-    'if (-not (Test-Path -LiteralPath "$directory\\$($thing.Name)")) { Move-Item -LiteralPath $thing.FullName -Destination $directory ',
+    'if (-not (Test-Path -LiteralPath "$directory\\$($thing.Name)")) { move_it $thing "$directory\\$($thing.Name)" ',
     'function fail($why) { move_back; echo "Not everything was put back, because $why. ', 'exit 1; }; ',
     'function undo($why) { move_back; if (Get-ChildItem -LiteralPath "$stage\\old" -Force -EA silentlycontinue) { fail $why; }; Remove-Item -LiteralPath $stage ', 'stop_here ',
     'function ask_if_it_fits($from, $to) { foreach ($thing in @(Get-ChildItem -LiteralPath $from -Force)) { $other = Get-Item -LiteralPath "$to\\$($thing.Name)" -Force ',
     'if ($other -and $other.PSIsContainer -ne $thing.PSIsContainer) { undo ', 'if ($other -and $thing.PSIsContainer) { ask_if_it_fits $thing.FullName $other.FullName; }',
     'function put_back($from, $to, $aside) { foreach ($thing in @(Get-ChildItem -LiteralPath $from -Force)) { $place = "$to\\$($thing.Name)"; if ($thing.PSIsContainer) { ',
     'if (-not (Test-Path -LiteralPath $place)) { fail ', 'put_back $thing.FullName $place "$aside\\$($thing.Name)"; } else { ',
-    'if (Test-Path -LiteralPath $place) { New-Item -ItemType Directory -Force -Path $aside ', 'Move-Item -LiteralPath $place -Destination $replaced ', 'if (-not $?) { fail ',
-    'Move-Item -LiteralPath $thing.FullName -Destination $place ', 'if (-not $?) { if ((Test-Path -LiteralPath $replaced) -and -not (Test-Path -LiteralPath $place)) { '
-    'Move-Item -LiteralPath $replaced -Destination $place ', 'fail ']
+    'if (Test-Path -LiteralPath $place) { New-Item -ItemType Directory -Force -Path $aside ', 'if (-not (move_it (Get-Item -LiteralPath $place -Force ', ' $replaced)) { fail ',
+    'if (-not (move_it $thing $place)) { if ((Test-Path -LiteralPath $replaced) -and -not (Test-Path -LiteralPath $place)) { '
+    'move_it (Get-Item -LiteralPath $replaced -Force ', ' $place | Out-Null; }; fail ']
 WITH_A_NAME = ['if ($backup -ne "$kept\\$name") { New-Item -ItemType Directory -Force -Path $kept | Out-Null; Move-Item -LiteralPath $backup -Destination "$kept\\$name" ',
                'if ($?) { $backup = "$kept\\$name"; }', 'Remove-Item -LiteralPath $',
-               'if ($backup -eq "$kept\\$name") { Move-Item -LiteralPath $backup -Destination "$backups\\$name" ']
+               'if ($backup -eq "$kept\\$name") { Move-Item -LiteralPath $backup -Destination "$backups\\$name" ',
+               'if (-not $?) { Remove-Item -LiteralPath $backup ',
+               'if (-not (Get-ChildItem -LiteralPath $kept -Force -EA silentlycontinue)) { Remove-Item -LiteralPath $kept -Force ']
+# The question whether a backup is there, and empty only when its name says so. The code asks it in one of these ways.
+IS_NOT_THERE = {"if (-not $file -or ($backup -like '*.empty') -eq ($file.Length -gt 0)) { ": '$file = Get-Item -LiteralPath $backup -Force -EA silentlycontinue; ',
+                'if (-not (is_good $backup)) { ': 'function is_good($path) { $file = Get-Item -LiteralPath $path -Force -EA silentlycontinue; '
+                                                  "return ($file -and (($name -like '*.empty') -ne ($file.Length -gt 0))); }",
+                'if (-not (Get-Item -LiteralPath $backup -Force -EA silentlycontinue).Length) { ': ''}
+# Compress-Archive leaves out what is hidden, so that the count of the files must have it.
 ZIP_IS_WHOLE = ['if (Test-Path -LiteralPath "$directory\\%s") { Write-Error "No backup of ' % LOCK_ON_WINDOWS, 'return; }; ',
-                '$failed = $null; $unread = $null; ', 'Compress-Archive ', '-ErrorVariable failed; } catch { $failed = $_; ',
+                '$failed = $null; $unread = $null; ', '$visible = @(Get-ChildItem -LiteralPath $directory -ErrorVariable +unread); ',
+                'Get-ChildItem -LiteralPath $_.FullName -Recurse -Force -ErrorVariable +unread; ', '$files = @($inside | Where-Object { -not $_.PSIsContainer }); ',
+                'Compress-Archive -LiteralPath $visible.FullName -DestinationPath $zip -ErrorVariable failed; } catch { $failed = $_; ',
                 "[System.IO.Compression.ZipFile]::OpenRead($zip); ", "$end = 'part'; } catch { $end = ''; }; "]
 
 
@@ -1551,7 +1571,7 @@ async def test_a_powershell_command_sets_what_it_reads_and_reads_what_it_sets(ex
         sets = r'(?i)(\$(\w+) = |-ErrorVariable \+?(\w+)|foreach \(\$(\w+) in )'
         has = {name.lower() for names in re.findall(sets, command) for name in names[1:] if name} | \
             {name.lower() for names in re.findall(r'function \w+\(([^)]*)\)', command) for name in re.findall(r'\w+', names)}
-        reads = {name.lower() for name in re.findall(r'\$(\w+)', re.sub(sets, '', command))} - {'_', 'null', 'matches', 'profile', 'pshome'}
+        reads = {name.lower() for name in re.findall(r'\$(\w+)', re.sub(sets, '', command))} - {'_', 'null', 'true', 'false', 'matches', 'profile', 'pshome'}
         assert has == reads, command
         functions = re.findall(r'function (\w+)', command)
         assert not [name for name in functions if len(re.findall(r'\b%s\b' % name, command)) < 2], command
@@ -1568,17 +1588,19 @@ async def test_a_powershell_command_looks_at_a_backup_before_it_changes_somethin
         look = re.search(r'stop_here "the backup \$backup is missing or (empty|\$wrong)"', steps)
         change = re.search(r'\b(Copy|Move|Remove|Rename|New)-Item\b|Expand-Archive', steps)
         assert look and change and look.start() < change.start(), command
+        assert [asked for asked, before in IS_NOT_THERE.items() if steps[:look.start()].endswith(asked) and not _get_missing_step(command, [before])], command
         assert re.search(r'function stop_here\(\$why\) \{.*echo "Nothing was changed, because \$why\.";\s*exit 1;\s*\};', command), command
         removed = re.findall(r'Remove-Item (?:-LiteralPath )?(\S+)', command)
         assert removed and set(removed) <= own, command
         for match in re.finditer(r'\b(Copy|Move)-Item ([^;]*);(\s*\}?;?\s*)(if \((?:-not )?\$\?\))?', command):
-            goes_back = '$thing.FullName -Destination $directory ' in match.group(2) or '$replaced -Destination $place' in match.group(2)
-            assert match.group(4) or goes_back, (match.group(), command)
+            assert match.group(4), (match.group(), command)
+        # Move-Item may read [ in its destination as a pattern, and a[1] would replace a1. So it only gets names that the plugin has made.
+        assert set(re.findall(r'\bMove-Item [^;]*-Destination (\S+)', command)) <= {'"$kept\\$name"', '"$backups\\$name"'}, command
         for unpacked in re.finditer(r'Expand-Archive', command):
             assert re.match(r'Expand-Archive -LiteralPath \$backup -DestinationPath "\$stage\\new" -ErrorAction Stop;\s*\} catch \{\s*undo ', command[unpacked.start():]), command
             assert re.search(r'try \{\s*$', command[:unpacked.start()]), command
             only_whole = steps.index("if ($name -like '*.whole.zip')")
-            assert steps.index('undo "the backup cannot be unpacked whole"') < only_whole < steps.index('"$stage\\old" -EA silentlycontinue -Force'), command
+            assert steps.index('undo "the backup cannot be unpacked whole"') < only_whole < steps.index('move_it $thing "$stage\\old\\'), command
         assert "'SymbolicLink'" in command, command
         is_directory = 'Expand-Archive' in command
         assert not _get_missing_step(steps, WAYS_BACK['a directory' if is_directory else 'a file']), command
@@ -1598,9 +1620,11 @@ async def test_a_powershell_command_keeps_or_reports_a_copy_only_when_it_has_wor
         if 'Copy-Item' in command:
             assert re.search(r'Copy-Item -LiteralPath \S+ -Destination (\S+);\s*if \(\$\? -and \(\(Get-Item -LiteralPath \1 -Force\)\.Length -or -not [^{]*\.Length\)\) \{'
                              r'.*Rename-Item -LiteralPath \1 .*\} else \{ Remove-Item -LiteralPath \1 -Force -EA silentlycontinue; \};', command), command
+            assert re.search(r"if \(-not [^{]*\.Length\) \{ \$end = 'empty'; \};", command), command
         else:
             condition = re.search(r'if \(([^{]*(?:\{[^}]*\})[^{]*)\) \{\s*\$end = \'whole\';', command).group(1)
-            for question in ('$end', '-not $failed', '-not $unread', '$_.LinkType', '$packed.Count -eq $files.Count', '$size -eq '):
+            for question in ('$end', '-not $failed', '-not $unread', '-not ($inside | Where-Object { $links -contains $_.LinkType })',
+                             '$packed.Count -eq $files.Count', '$size -eq '):
                 assert question in condition, (question, command)
             assert re.search(r'\} else \{\s*Remove-Item -LiteralPath \$zip -Force', command) and LOCK_ON_WINDOWS in command, command
             assert command.count("'whole'") == 1 and not _get_missing_step(command, ZIP_IS_WHOLE), command

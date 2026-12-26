@@ -28,8 +28,8 @@
             is_dir() { is_name "$1" && [ -d "$1" ] && [ ! -L "$1" ]; };
             stays() { case "$name/${1##*/}" in *.whole.tar.gz/.*) ;; *.whole.tar.gz/*) false;; esac; };
             get_shut() { for right in r w x; do [ "-$right" "$1" ] || printf '%s' "$right"; done; };
-            open_dir() { [ -z "$2" ] || chmod u+rwx "$1"; };
-            shut_dir() { [ -z "$2" ] || chmod "u-$2" "$1"; };
+            open_dir() { [ -z "$2" ] || chmod u+rwx "$1" 2>/dev/null; };
+            shut_dir() { [ -z "$2" ] || chmod "u-$2" "$1" 2>/dev/null; };
             empty_out() { find "$1" -type d ! -perm -700 -exec chmod u+rwx {} \; ; rm -rf "$1" 2>/dev/null || { chmod -RN "$1" 2>/dev/null; rm -rf "$1"; }; };
             undo() {
               if [ "$pid" ] && [ "$(cat "$stage/pid")" = "$pid" ]; then empty_out "$stage"; fi 2>/dev/null;
@@ -46,7 +46,7 @@
             fits() {
               set -- "$1" "$2" "$(get_shut "$1")" "$(get_shut "$2")";
               open_dir "$2" "$4";
-              if ! open_dir "$1" "$3" 2>/dev/null; then
+              if ! open_dir "$1" "$3"; then
                 { [ "${1%/*}" = "$directory" ] && rmdir "$2" 2>/dev/null; } || clash=$1;
                 return 0;
               fi;
@@ -100,7 +100,7 @@
             made=;
             pid=;
             [ -d "$directory" ] || { mkdir -p "$directory" 2>/dev/null && made=1; } || stop "$directory cannot be created $where";
-            inside=$(cd -P "$directory/" && pwd -P) || undo "nobody can go to $directory $where";
+            inside=$(cd -P "$directory/" 2>/dev/null && pwd -P) || undo "nobody can go to $directory $where";
             case "$( { cat /proc/self/mounts || mount; } 2>/dev/null | LC_ALL=C sed 's|\\040| |g;s|\\134|\\|g')" in
               *" ${inside%/}/"*) undo "something is mounted inside $directory $where";;
             esac;
@@ -110,10 +110,11 @@
             fi;
             pid=;
             ! is_there "$stage" || stop "another restore works in $stage, or was broken off there $where";
-            mkdir -m 700 "$stage" || undo "$stage cannot be created $where";
-            sh -c 'printf "%s" "$PPID"' > "$stage/pid";
-            pid=$(cat "$stage/pid") && [ "$pid" ] || { rm -rf "$stage"; undo "$stage cannot be written $where"; };
-            { mkdir "$new" && cat "$backup" | gzip -dc > /dev/null 2>&1 && (cd -P "$new" && tar -xpzf "$backup"); } || undo "the backup cannot be unpacked whole $where";
+            mkdir -m 700 "$stage" 2>/dev/null || undo "$stage cannot be created $where";
+            { sh -c 'printf "%s" "$PPID"' > "$stage/pid"; } 2>/dev/null;
+            pid=$(cat "$stage/pid" 2>/dev/null) && [ "$pid" ] || { rm -rf "$stage"; undo "$stage cannot be written $where"; };
+            why=$( { mkdir "$new" && cat "$backup" | gzip -dc > /dev/null && (cd -P "$new" && tar -xpzf "$backup"); } 2>&1) ||
+              undo "the backup cannot be unpacked whole$(printf '%s\n' "$why" | LC_ALL=C sed -n '/./{s|^|: |p;q;}') $where";
             ! is_there "$new/${stage##*/}" || undo "the backup holds a restore that was broken off $where";
             touch -r "$new" "$backup" 2>/dev/null;
             shut=$(get_shut "$new");
@@ -130,12 +131,12 @@
               fi;
             done;
             [ -z "$clash" ] || undo "$clash cannot be changed, or only one of it and its backup is a directory $where";
-            mkdir "$old" || undo "$old cannot be created $where";
+            mkdir "$old" 2>/dev/null || undo "$old cannot be created $where";
             for thing in "$directory"/*; do
-              if is_there "$thing" && ! stays "$thing" && ! move "$thing" "$old/${thing##*/}"; then
+              if is_there "$thing" && ! stays "$thing" && ! move "$thing" "$old/${thing##*/}" 2>/dev/null; then
                 back;
-                ! rmdir "$old" 2>/dev/null || undo "something in $directory cannot be moved $where";
-                fail "something in $directory cannot be moved";
+                ! rmdir "$old" 2>/dev/null || undo "$thing cannot be moved $where";
+                fail "$thing cannot be moved";
               fi;
             done;
             for thing in "$new"/* "$new"/.*; do
@@ -176,9 +177,10 @@
           $stage = "$directory\.sdr";
           $links = @('SymbolicLink', 'Junction');
           function stop_here($why) { echo "Nothing was changed, because $why."; exit 1; };
+          function move_it($thing, $to) { try { $thing.MoveTo($to); return $true; } catch { return $false; }; };
           function move_back {
             foreach ($thing in @(Get-ChildItem -LiteralPath "$stage\old" -Force -EA silentlycontinue)) {
-              if (-not (Test-Path -LiteralPath "$directory\$($thing.Name)")) { Move-Item -LiteralPath $thing.FullName -Destination $directory -Force -EA silentlycontinue; };
+              if (-not (Test-Path -LiteralPath "$directory\$($thing.Name)")) { move_it $thing "$directory\$($thing.Name)" | Out-Null; };
             };
           };
           function fail($why) {
@@ -210,12 +212,10 @@
                 $replaced = "$aside\$($thing.Name)";
                 if (Test-Path -LiteralPath $place) {
                   New-Item -ItemType Directory -Force -Path $aside -EA silentlycontinue | Out-Null;
-                  Move-Item -LiteralPath $place -Destination $replaced -EA silentlycontinue -Force;
-                  if (-not $?) { fail "$place cannot be moved"; };
+                  if (-not (move_it (Get-Item -LiteralPath $place -Force -EA silentlycontinue) $replaced)) { fail "$place cannot be moved"; };
                 };
-                Move-Item -LiteralPath $thing.FullName -Destination $place -EA silentlycontinue -Force;
-                if (-not $?) {
-                  if ((Test-Path -LiteralPath $replaced) -and -not (Test-Path -LiteralPath $place)) { Move-Item -LiteralPath $replaced -Destination $place -EA silentlycontinue -Force; };
+                if (-not (move_it $thing $place)) {
+                  if ((Test-Path -LiteralPath $replaced) -and -not (Test-Path -LiteralPath $place)) { move_it (Get-Item -LiteralPath $replaced -Force -EA silentlycontinue) $place | Out-Null; };
                   fail "$place cannot be put back";
                 };
               };
@@ -249,8 +249,7 @@
           if (Test-Path -LiteralPath "$stage\new\.sdr") { undo "the backup holds a restore that was broken off"; };
           if ($name -like '*.whole.zip') {
             foreach ($thing in @(Get-ChildItem -LiteralPath $directory | Where-Object { $_.Name -ne '.sdr' })) {
-              Move-Item -LiteralPath $thing.FullName -Destination "$stage\old" -EA silentlycontinue -Force;
-              if (-not $?) { undo "$($thing.FullName) cannot be moved"; };
+              if (-not (move_it $thing "$stage\old\$($thing.Name)")) { undo "$($thing.FullName) cannot be moved"; };
             };
           };
           ask_if_it_fits "$stage\new" $directory;

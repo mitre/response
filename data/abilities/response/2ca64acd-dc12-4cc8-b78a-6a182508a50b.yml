@@ -49,7 +49,7 @@
               mkdir -m 700 "$beside" 2>/dev/null || { [ -d "$beside" ] && [ ! -L "$beside" ] && [ -O "$beside" ]; } || stop "$beside cannot be created";
               rm -f "$new";
               { [ -e "$filepath" ] && cp -a "$filepath" "$new" && cat "$backup" > "$new"; } 2>/dev/null ||
-                { rm -f "$new"; cp "$backup" "$new"; } || { drop; stop "there is no room for the backup beside $filepath"; };
+                { rm -f "$new"; cp "$backup" "$new"; } 2>/dev/null || { drop; stop "there is no room for the backup beside $filepath"; };
             else
               new=$backup;
             fi;
