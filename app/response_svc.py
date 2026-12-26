@@ -8,8 +8,8 @@ import yaml
 from aiohttp import web
 from copy import deepcopy
 
+from app.api.v2.responses import JsonHttpBadRequest, JsonHttpNotFound
 from app.objects.secondclass.c_fact import Fact
-from app.service.auth_svc import check_authorization
 from app.objects.c_adversary import DEFAULT_OBJECTIVE_ID
 from app.objects.c_operation import Operation
 from app.objects.c_source import Source
@@ -77,17 +77,18 @@ class ResponseService(BaseService):
         self.search_time_range = DEFAULT_SEARCH_TIME_RANGE
         self.ops = dict()
 
-    @check_authorization
     async def update_responder(self, request):
-        data = dict(await request.json())
-        if not await self.data_svc.locate('adversaries', match=dict(adversary_id=data['adversary_id'])):
-            raise web.HTTPNotFound(text='Adversary does not exist')
-        self.set_config(name='response', prop='adversary', value=data['adversary_id'])
+        try:
+            adversary_id = (await request.json())['adversary_id']
+        except (ValueError, LookupError, TypeError):
+            raise JsonHttpBadRequest('The request needs `adversary_id`')
+        if not await self.data_svc.locate('adversaries', match=dict(adversary_id=adversary_id)):
+            raise JsonHttpNotFound('Adversary does not exist')
+        self.set_config(name='response', prop='adversary', value=adversary_id)
         await self.apply_adversary_config()
         await self._save_configurations()
         return web.json_response('complete')
 
-    @check_authorization
     async def response_adversaries(self, request):
         adversaries = [a for a in await self.data_svc.locate('adversaries') if await a.which_plugin() == 'response']
         await self.apply_adversary_config()
@@ -95,7 +96,6 @@ class ResponseService(BaseService):
         res = dict(adversaries=adversaries, auto_response=self.adversary.adversary_id if self.adversary else None)
         return web.json_response(res)
 
-    @check_authorization
     async def response_abilities(self, request):
         abilities = [a for a in await self.data_svc.locate('abilities') if await a.which_plugin() == 'response']
         await self.apply_adversary_config()

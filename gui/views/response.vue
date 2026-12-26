@@ -7,16 +7,16 @@ const selectedAdversaryId = ref("");
 const abilities = ref([]);
 
 const getAdversaries = async () => {
-  const { data } = await $api.get("/plugin/responder/adversaries");
+  const { data } = await $api.get("/api/v2/plugins/response/adversaries");
   adversaries.value = data.adversaries;
   selectedAdversaryId.value = data.auto_response;
 };
 const getAbilities = async () => {
-  const { data } = await $api.get("/plugin/responder/abilities");
+  const { data } = await $api.get("/api/v2/plugins/response/abilities");
   abilities.value = data;
 };
 const saveAutoResponse = async () => {
-  await $api.post("/plugin/responder/update", {
+  await $api.post("/api/v2/plugins/response/update", {
     adversary_id: selectedAdversaryId.value,
   });
 };
