@@ -3,7 +3,7 @@ from plugins.response.app.response_svc import ResponseService
 
 name = 'Response'
 description = 'An automated incident response plugin'
-address = '/plugin/responder/gui'
+address = None
 access = BaseWorld.Access.BLUE
 # What Caldera can do with this plugin while the server runs
 # No reload: the saved state of the server can hold process trees, which are objects of this plugin's code
@@ -18,7 +18,6 @@ async def enable(services):
     await services.get('data_svc').apply('processtrees')
     await response_svc.renew_saved_commands()
     app = services.get('app_svc').application
-    app.router.add_route('GET', '/plugin/responder/gui', response_svc.splash)
     app.router.add_route('POST', '/plugin/responder/update', response_svc.update_responder)
     app.router.add_route('GET', '/plugin/responder/adversaries', response_svc.response_adversaries)
     app.router.add_route('GET', '/plugin/responder/abilities', response_svc.response_abilities)

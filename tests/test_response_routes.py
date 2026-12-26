@@ -7,8 +7,6 @@ import glob
 import os
 from unittest.mock import AsyncMock, MagicMock
 
-import aiohttp_jinja2
-import jinja2
 import pytest
 import yaml
 from aiohttp import web
@@ -27,7 +25,6 @@ from plugins.response.app.response_svc import ResponseService
 CALDERA_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 API_KEYS = dict(red='ADMIN123', blue='BLUEADMIN123')  # as set in conf/default.yml
 ROUTES = [
-    ('GET', '/plugin/responder/gui'),
     ('POST', '/plugin/responder/update'),
     ('GET', '/plugin/responder/adversaries'),
     ('GET', '/plugin/responder/abilities'),
@@ -59,8 +56,6 @@ async def responder_client(monkeypatch, isolated_registry):
     services = app_svc.get_services()
     await auth_svc.apply(app_svc.application, auth_svc.get_config('users'))
     await auth_svc.set_login_handlers(services)
-    aiohttp_jinja2.setup(app_svc.application,
-                         loader=jinja2.FileSystemLoader([os.path.join('plugins', 'response', 'templates')]))
 
     await hook.enable(services)
     for filename in glob.glob(os.path.join('plugins', 'response', 'data', 'adversaries', '*.yml')):

@@ -6,7 +6,6 @@ import uuid
 import yaml
 
 from aiohttp import web
-from aiohttp_jinja2 import template
 from copy import deepcopy
 
 from app.objects.secondclass.c_fact import Fact
@@ -77,12 +76,6 @@ class ResponseService(BaseService):
         self.abilities = []
         self.search_time_range = DEFAULT_SEARCH_TIME_RANGE
         self.ops = dict()
-
-    @check_authorization
-    @template('response.html')
-    async def splash(self, request):
-        await self.apply_adversary_config()
-        return dict(auto_response=self.adversary)
 
     @check_authorization
     async def update_responder(self, request):
