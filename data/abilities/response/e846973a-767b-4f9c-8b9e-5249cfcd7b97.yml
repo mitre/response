@@ -13,7 +13,7 @@
           name=${0+#{file.backup.name}};
           filepath=${0+#{file.sensitive.path}};
           backups="/tmp/sensitive_file_backups";
-          kept="/tmp/sensitive_files_not_put_back";
+          kept="/tmp/sensitive_files_not_put_back.$(id -u)";
           backup="$backups/$name";
           case "$filepath" in /*) ;; *) filepath="./$filepath";; esac;
           folder="${filepath%/*}/";
@@ -25,13 +25,14 @@
             stop() { [ -z "$saved" ] || rm -f "$saved"; printf 'Nothing was changed, because %s.\n' "$1" >&2; exit 1; };
             own() { [ -d "$kept" ] && [ ! -L "$kept" ] && [ -O "$kept" ]; };
             is_good() { case "$name" in *.empty) [ -f "$1" ] && [ ! -s "$1" ];; *) [ -s "$1" ];; esac; };
+            whose() { ls -dln "$1" | awk '{ print $3, $4; exit }'; };
             save() {
               if [ "$saved" ] || [ ! -e "$filepath" ]; then return 0; fi;
               own || return 1;
               number=1;
               while [ -e "$kept/$name.replaced$number" ]; do number=$((number+1)); done;
               saved="$kept/$name.replaced$number";
-              cp -p "$filepath" "$saved" || { rm -f "$saved"; saved=; return 1; };
+              cp -p "$filepath" "$saved" 2>/dev/null || { rm -f "$saved"; saved=; return 1; };
             };
             is_good "$backup" || ! own || ! is_good "$kept/$name" || backup="$kept/$name";
             case "$name" in *.empty) wrong="no longer empty";; *) wrong=empty;; esac;
@@ -51,12 +52,12 @@
             else
               new=$backup;
             fi;
-            if [ "$new" != "$backup" ] && mv -f "$new" "$filepath" 2>/dev/null; then
+            if [ "$new" != "$backup" ] && { [ ! -e "$filepath" ] || [ "$(whose "$new")" = "$(whose "$filepath")" ]; } && mv -f "$new" "$filepath" 2>/dev/null; then
               :;
             elif ! save; then
               drop;
               stop "$filepath can be neither replaced nor kept $where";
-            elif ! cat "$new" > "$filepath"; then
+            elif ! { cat "$new" > "$filepath"; } 2>/dev/null; then
               if [ -e "$filepath" ] && ! { cat "$saved" > "$filepath"; cmp -s "$saved" "$filepath"; } 2>/dev/null; then
                 printf 'Not put back: %s cannot be written whole. What was in it is in %s, the backup in %s.\n' "$filepath" "$saved" "$backup" >&2;
                 exit 1;

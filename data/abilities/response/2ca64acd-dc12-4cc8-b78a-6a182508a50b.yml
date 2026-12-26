@@ -31,12 +31,13 @@
           (
             drop() { rm -f "$beside/new"; rmdir "$beside" 2>/dev/null; };
             stop() { [ -z "$saved" ] || rm -f "$saved"; printf 'Nothing was changed, because %s.\n' "$1" >&2; exit 1; };
+            whose() { ls -dln "$1" | awk '{ print $3, $4; exit }'; };
             save() {
               if [ "$saved" ] || [ ! -e "$filepath" ]; then return 0; fi;
               number=1;
               while [ -e "hosts_replaced$number" ]; do number=$((number+1)); done;
               saved="hosts_replaced$number";
-              cp -p "$filepath" "$saved" || { rm -f "$saved"; saved=; return 1; };
+              cp -p "$filepath" "$saved" 2>/dev/null || { rm -f "$saved"; saved=; return 1; };
             };
             case "$backup" in *.empty) [ ! -s "$backup" ];; *) [ -s "$backup" ];; esac || stop "the backup $backup is missing or empty";
             if [ -L "$filepath" ] || { [ -e "$filepath" ] && [ ! -f "$filepath" ]; }; then stop "$filepath is no file any more"; fi;
@@ -52,12 +53,12 @@
             else
               new=$backup;
             fi;
-            if [ "$new" != "$backup" ] && mv -f "$new" "$filepath" 2>/dev/null; then
+            if [ "$new" != "$backup" ] && { [ ! -e "$filepath" ] || [ "$(whose "$new")" = "$(whose "$filepath")" ]; } && mv -f "$new" "$filepath" 2>/dev/null; then
               :;
             elif ! save; then
               drop;
               stop "$filepath can be neither replaced nor kept";
-            elif ! cat "$new" > "$filepath"; then
+            elif ! { cat "$new" > "$filepath"; } 2>/dev/null; then
               if [ -e "$filepath" ] && ! { cat "$saved" > "$filepath"; cmp -s "$saved" "$filepath"; } 2>/dev/null; then
                 printf 'Not put back: %s cannot be written whole. What was in it is in %s, the backup in %s.\n' "$filepath" "$saved" "$backup" >&2;
                 exit 1;

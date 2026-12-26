@@ -57,7 +57,7 @@ PARSERS, REQUIREMENTS = ({'plugins.response.app.%s.%s' % (kind, os.path.splitext
 KNOW_CRON_JOBS, FIND_CRON_JOBS = 'ba907d7a-b334-47e7-b652-4e481b5aa534', 'ee54384f-cfbc-4228-9dc1-cc5632307afb'
 REMOVE_CRON_JOB = '32e563bb-ba06-4bcc-b817-fc2c434c0b66'
 BACKUPS = '/tmp/sensitive_file_backups/'  # where the commands for sh keep the backups that they report
-KEPT = '/tmp/sensitive_files_not_put_back'  # where a backup is while a command puts it back
+KEPT = '/tmp/sensitive_files_not_put_back.%d' % os.geteuid()  # where a backup is while a command of this user puts it back
 LOCK, LOCK_ON_WINDOWS = '.sensitive_directory_restore', '.sdr'  # where a command works in a directory that it puts back
 # What a backup is, by the end of its name.
 WHOLE, EMPTY, PART = ('.whole', '.whole.tar.gz', '.whole.zip'), ('.empty',), ('.part.tar.gz', '.part.zip')
@@ -83,8 +83,8 @@ TAKES_TEXT = {'if', 'else', 'foreach', 'while', 'try', 'catch', 'function', 'ret
               'Where-Object', 'exit'}
 # The programs that a command for sh with a reported text may start. The first take the text as an argument, also one that is only -,
 # the others only do something else, because they read more than a text in it. The code does not tell this.
-TAKES_ARGUMENT = {'cat', 'cp', 'crontab', 'find', 'mkdir', 'mv', 'rm', 'rmdir', 'tar', 'touch'}
-OTHER_PROGRAMS = {'awk', 'cut', 'gzip', 'mount', 'sed', 'sha256sum', 'shasum'}
+TAKES_ARGUMENT = {'cat', 'cp', 'crontab', 'find', 'ls', 'mkdir', 'mv', 'rm', 'rmdir', 'tar', 'touch'}
+OTHER_PROGRAMS = {'awk', 'cut', 'gzip', 'id', 'mount', 'sed', 'sha256sum', 'shasum'}
 # The options with which a program takes the next argument as it is, also one that begins with -. The code does not tell this.
 TAKES_VALUE = {('crontab', '-u'), ('find', '-name')}
 # How a command starts to put a file or a directory in a place. The code does not tell this.
@@ -365,6 +365,13 @@ async def test_every_cd_in_a_command_for_sh_has_the_option_p(executors):
     assert len(changes) >= 8, len(changes)
 
 
+async def test_no_command_for_sh_compares_a_name_with_a_set_of_characters(executors):
+    """BusyBox does not find a name with it that is not UTF-8. A command that moves files would then lose that one."""
+    commands = [re.sub("'[^']*'", '', command) for command in _get_commands_for_sh(executors)]
+    assert not [command for command in commands if re.search(r'\[[^\s\]]+\]', command)]
+    assert len(commands) >= 40, len(commands)
+
+
 async def test_every_command_finds_what_a_user_names_in_the_same_way(executors):
     """Also for the clean-up. Whether this one way is right is a question for test_what_is_watched_is_found_when_it_changes_and_put_back."""
     commands = _get_commands_for_sh(executors)
@@ -522,11 +529,11 @@ case "${0##*/} $3" in
   rm*) for path; do case "$path" in "$FOLDER"/*) ;; /*) exit 1 ;; esac; done; exec /bin/rm "$@" ;;
 esac
 '''
-# A program that changes something, also cat, because the shell has emptied a file for it. The one with the number STOP_AT, and everything
-# that works for the command, is killed before that.
+# A program that changes something, also cat, because the shell has emptied a file for it. Before the one with the number STOP_AT everything
+# that works for the command is killed, or this one only fails.
 STOPS = '''#!/bin/sh
 printf x >> "$STARTED"
-[ "$(wc -c < "$STARTED")" -ne "$STOP_AT" ] || kill -9 0
+[ "$(wc -c < "$STARTED")" -ne "$STOP_AT" ] || $HOW
 exec %s "$@"
 '''
 CHANGES_SOMETHING = ('cat', 'chmod', 'cp', 'mkdir', 'mv', 'rm', 'rmdir', 'tar', 'touch')
@@ -549,7 +556,8 @@ exit 1
 def run(tmp_path):
     """Run a command in a real shell with the real programs of this machine, and return its output. Its errors and its exit code
     are in files. With full_at no file gets larger than that: a program writes the first part and then gets an error, as on a full disk.
-    With room all backups together get no larger than that. With stop_at the command is killed before that change."""
+    With room all backups together get no larger than that. With stop_at the command is killed before that change, and with fail_at the
+    program for that change fails."""
     programs, work = tmp_path / AGENT / 'programs', tmp_path / 'work'
     programs.mkdir(parents=True)
     work.mkdir()
@@ -561,15 +569,16 @@ def run(tmp_path):
             _write_program(tmp_path / AGENT / folder / name, text % (programs / name if name == 'rm' else shutil.which(name)))
     env = dict(HOME=str(tmp_path / AGENT), OLDPWD=str(tmp_path), FOLDER=str(tmp_path), CRONTAB=str(tmp_path / 'crontab'), PATH=os.pathsep.join([str(programs), os.environ['PATH']]))
 
-    async def _run_command(shell, command, values=(), language=LANGUAGES[-1], full_at=None, room=None, stop_at=None):
+    async def _run_command(shell, command, values=(), language=LANGUAGES[-1], full_at=None, room=None, stop_at=None, fail_at=None):
         def fill_disk():
             signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
             resource.setrlimit(resource.RLIMIT_FSIZE, (full_at, full_at))
 
         built, special = await _build(_move(command, tmp_path), dict(values), 'sh'), {}
-        if room or stop_at:
+        if room or stop_at or fail_at:
             (tmp_path / STARTED).write_text('')
-            special = dict(ROOM=str(room), STOP_AT=str(stop_at), STARTED=str(tmp_path / STARTED), BACKUPS=str(_get_backups(tmp_path)),
+            special = dict(ROOM=str(room), STOP_AT=str(stop_at or fail_at), HOW='kill -9 0' if stop_at else 'exit 1',
+                           STARTED=str(tmp_path / STARTED), BACKUPS=str(_get_backups(tmp_path)),
                            PATH=os.pathsep.join([str(tmp_path / AGENT / ('small' if room else 'stops')), env['PATH']]))
         result = subprocess.run([shutil.which(shell), '-c', built], cwd=work, env=dict(env, LANG=language, **special), capture_output=True, timeout=60,
                                 preexec_fn=fill_disk if full_at else None, start_new_session=bool(stop_at))
@@ -714,9 +723,10 @@ def _write_watched(folder, text='before'):
             _remove(path)
     work = folder / 'work'
     (work / 'directory' / 'two words' / 'deep').mkdir(parents=True)
-    (work / 'directory' / '.hidden').mkdir()
+    (work / 'directory' / '.hidden' / '.deep').mkdir(parents=True)
     for path in (*(folder / name for name in WATCHED_FILES), work / 'file', work / 'directory' / 'inside', work / 'directory' / 'two words' / 'deep' / 'inside',
-                 work / 'directory' / '.hidden' / 'inside'):
+                 work / 'directory' / '.hidden' / 'inside', work / 'directory' / '.hidden' / '.inside',
+                 work / 'directory' / '.hidden' / '.deep' / 'inside'):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
     (work / 'directory' / 'link').symlink_to('inside')
@@ -807,10 +817,20 @@ def _cut_the_end_of_the_backup(case):
     _cut_the_backup(case, 1)
 
 
-def _change_a_byte_of_the_backup(case):
+def _cut_the_backup_of_what_is_gone(case):
+    _cut_the_backup(case)
+    _remove(case.thing)
+
+
+def _change_a_byte_of_the_backup(case, place=0.5):
     content = bytearray(case.backup.read_bytes())
-    content[len(content) // 2] ^= 1
+    content[int(len(content) * place) if place > 0 else place] ^= 1
     case.backup.write_bytes(content)
+
+
+def _change_the_checksum_of_the_backup(case):
+    """The tar of macOS does not look at it. A changed byte elsewhere can still give files, but with another content."""
+    _change_a_byte_of_the_backup(case, -6)
 
 
 def _put_a_link_there(case, more=''):
@@ -828,11 +848,11 @@ def _put_another_kind_there(case):
     path.write_text('after')
 
 
-def _let_a_file_be_a_directory(case):
+def _let_a_file_be_a_directory(case, name='inside'):
     """In what is hidden, because a restore puts the rest away as it is."""
-    (case.thing / '.hidden' / 'inside').unlink()
-    (case.thing / '.hidden' / 'inside').mkdir()
-    (case.thing / '.hidden' / 'inside' / 'one').write_text('after')
+    (case.thing / '.hidden' / name).unlink()
+    (case.thing / '.hidden' / name).mkdir()
+    (case.thing / '.hidden' / name / 'one').write_text('after')
 
 
 def _take_the_place_beside_it(case):
@@ -859,13 +879,19 @@ def _close_the_directory_above(case):
     case.thing.parent.chmod(0o555)
 
 
+def _let_the_directory_above_be_gone(case):
+    return str(case.thing.with_name('gone') / 'file')
+
+
 NO_PROCESS = '99999999'
 OF_EACH = (_let_the_backup_be_gone, _let_the_backup_be_empty, _put_a_link_there, _put_another_kind_there, _take_the_place_beside_it,
            *([_close_the_directory_above] if os.geteuid() else []))
-OF_A_DIRECTORY = (_cut_the_backup, _cut_the_backup_early, _cut_the_end_of_the_backup, _change_a_byte_of_the_backup, _let_a_file_be_a_directory,
-                  _leave_a_restore_that_was_broken_off, _let_another_restore_work,
+OF_A_DIRECTORY = (_cut_the_backup, _cut_the_backup_early, _cut_the_end_of_the_backup, _change_a_byte_of_the_backup,
+                  _change_the_checksum_of_the_backup, _cut_the_backup_of_what_is_gone,
+                  _let_a_file_be_a_directory, functools.partial(_let_a_file_be_a_directory, name='.inside'), _leave_a_restore_that_was_broken_off,
+                  _let_another_restore_work,
                   *(functools.partial(_put_a_link_there, more=more) for more in ('/', '//', '/.', '/./')))
-DAMAGE = (_let_the_backup_be_gone, _let_the_backup_be_empty, *OF_A_DIRECTORY[:4])
+DAMAGE = (_let_the_backup_be_gone, _let_the_backup_be_empty, *OF_A_DIRECTORY[:6])
 
 
 @pytest.mark.parametrize('shell', SHELLS)
@@ -876,7 +902,7 @@ async def test_a_backup_that_cannot_be_put_back_changes_nothing(executors, run, 
     wrong, checked = [], 0
     for maker, command in _get_pairs(executors):
         is_directory = 'directory.sensitive.path' in _traits(command)
-        for state in OF_EACH + (OF_A_DIRECTORY if is_directory else ()):
+        for state in OF_EACH + (OF_A_DIRECTORY if is_directory else (_let_the_directory_above_be_gone,) if command not in maker.cleanup else ()):
             _write_watched(tmp_path)
             case = await _back_up(run, maker, command, tmp_path, shell)
             _change(case.thing)
@@ -884,7 +910,7 @@ async def test_a_backup_that_cannot_be_put_back_changes_nothing(executors, run, 
             before = _get_files(tmp_path)
             output = await run(shell, command, {**case.values, **{trait: other for trait in case.values if other and trait.endswith('.path')}})
             unchanged, checked = _get_files(tmp_path), checked + 1
-            if unchanged != before or not _is_refused(tmp_path, output, state not in (*DAMAGE[2:], _close_the_directory_above)):
+            if unchanged != before or not _is_refused(tmp_path, output):
                 wrong.append((state, command, output, (tmp_path / ERRORS).read_text(), set(unchanged.items()) ^ set(before.items())))
             if state in DAMAGE or wrong:
                 continue
@@ -952,13 +978,19 @@ async def test_a_backup_of_an_earlier_version_takes_nothing_away(executors, run,
     assert checked >= 4, checked
 
 
+def _get_pairs_and_closed(executors):
+    """Each command that puts a file back also for one in a directory where nobody may write, because it writes over that file."""
+    return [(maker, command, is_closed) for maker, command in _get_pairs(executors)
+            for is_closed in (False, True)[:1 if 'directory.sensitive.path' in _traits(command) else 2]]
+
+
 @pytest.mark.parametrize('old_name', [False, True])
 async def test_a_command_that_is_killed_takes_nothing_away(executors, run, tmp_path, old_name):
     """Each command for sh that puts a backup back, a clean-up too, killed before each change that it makes. Everything from before is still
     there, or everything from the backup is in its place. The backup is there too, until the clean-up of the hosts file is done. The same
     holds when the command runs once more after that."""
     checked = 0
-    for maker, command in _get_pairs(executors):
+    for maker, command, is_closed in _get_pairs_and_closed(executors):
         for stop_at in range(1, 200):
             _write_watched(tmp_path)
             case = await _back_up(run, maker, command, tmp_path)
@@ -967,6 +999,8 @@ async def test_a_command_that_is_killed_takes_nothing_away(executors, run, tmp_p
             _change(case.thing)
             for name in ('new', 'two words/new', '.hidden/new') if case.thing.is_dir() else ():
                 (case.thing / name).write_text('new %s' % name)
+            if is_closed:
+                case.thing.parent.chmod(0o555)
             before = collections.Counter(_get_contents(case.thing).values())
             await run('sh', command, case.values, stop_at=stop_at)
             is_over = _get_exit_code(tmp_path) != -signal.SIGKILL
@@ -987,10 +1021,48 @@ async def test_a_command_that_is_killed_takes_nothing_away(executors, run, tmp_p
     assert checked >= 50, checked
 
 
+@pytest.mark.parametrize('old_name', [False, True])
+async def test_a_command_says_the_truth_when_a_program_fails(executors, run, tmp_path, old_name):
+    """Each command for sh that puts a backup back, a clean-up too, when one after the other of the changes that it makes cannot be made. It
+    only ends well when all is in its place. When it says that nothing was changed, that is so. Otherwise each file is still at its
+    place, as it was or from the backup, and everything from before is still there."""
+    said = collections.Counter()
+    for maker, command, is_closed in _get_pairs_and_closed(executors):
+        for fail_at in range(1, 200):
+            _write_watched(tmp_path)
+            case = await _back_up(run, maker, command, tmp_path)
+            case = _give_the_name_of_an_earlier_version(case) if old_name else case
+            _change(case.thing)
+            for name in ('new', 'two words/new', '.hidden/new') if case.thing.is_dir() else ():
+                (case.thing / name).write_text('new %s' % name)
+            if is_closed:
+                case.thing.parent.chmod(0o555)
+            before, contents = _look_at(case.thing), collections.Counter(_get_contents(case.thing).values())
+            await run('sh', command, case.values, fail_at=fail_at)
+            there, line = _get_contents(case.thing), ((tmp_path / ERRORS).read_text().splitlines() or [''])[-1]
+            is_done, what = case.whole.items() <= there.items(), (fail_at, line, sorted(there), command)
+            if line.startswith('Nothing was changed, because '):
+                assert _get_exit_code(tmp_path) and _look_at(case.thing) == before, what
+                said['nothing'] += 1
+            elif is_done or not _get_exit_code(tmp_path):
+                assert is_done, what
+                said['done'] += 1
+            else:
+                assert re.match('Not (everything was )?put back[,:]', line) and set(there) >= set(case.whole), what
+                now = collections.Counter(path.read_bytes() for path in tmp_path.rglob('*')
+                                          if path.is_file() and not path.is_symlink() and path.relative_to(tmp_path).parts[0] != AGENT)
+                assert not contents - now, what
+                said['not all'] += 1
+            if len((tmp_path / STARTED).read_text()) < fail_at:
+                break
+        assert not _get_exit_code(tmp_path), command
+    assert said['done'] >= 10 and said['nothing'] >= 10 and said['not all'] >= 5, said
+
+
 def _look_at(thing):
-    """The kind, mode, time and content of everything in what is watched."""
+    """The kind, mode, time and content of everything in what is watched, without what a command has for its work there."""
     looks = {}
-    for path in (thing, *thing.rglob('*')):
+    for path in (thing, *(path for path in thing.rglob('*') if LOCK not in path.parts)):
         status = path.lstat()
         time = status.st_mtime_ns // 10 ** 9 if thing.is_dir() and path != thing else None  # macOS does not put back the time of the top
         looks[str(path.relative_to(thing))] = (stat.filemode(status.st_mode), time, os.readlink(path) if path.is_symlink() else path.is_file() and path.read_bytes())
@@ -1033,6 +1105,46 @@ async def test_a_whole_backup_makes_it_as_it_was(executors, run, tmp_path, shell
         assert set(_get_files(tmp_path)) ^ around == set() and not _get_kept(tmp_path).exists(), command
         checked += 1
     assert checked >= 4, checked
+
+
+OTHER_GROUPS = [group for group in ([os.getegid() + 1] if os.geteuid() == 0 else os.getgroups()) if group != os.getegid()]
+# cp for somebody who may not give a file to the owner or the group that it had.
+CP_FOR_OTHERS = '''#!/bin/sh
+%s "$@" || exit
+for to; do :; done
+%s "$to"
+'''
+
+
+@pytest.mark.parametrize('what', [pytest.param('owner', marks=pytest.mark.skipif(os.geteuid() != 0, reason='only root can give a file away')),
+                                  pytest.param('group', marks=pytest.mark.skipif(not OTHER_GROUPS, reason='this user has only one group'))])
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_file_that_is_put_back_belongs_to_the_same_ones(executors, run, tmp_path, shell, what):
+    """Each command for sh that puts a file back, a clean-up too, when a new file cannot belong to whom the present one does. A program that
+    reads the file through its group can still do that. A file that the agent may not write then stays as it is."""
+    checked = 0
+    for (maker, command), mode in itertools.product(_get_pairs(executors), (0o640, 0o440) if os.geteuid() else (0o640,)):
+        if 'directory.sensitive.path' in _traits(command):
+            continue
+        _write_watched(tmp_path)
+        case = await _back_up(run, maker, command, tmp_path, shell)
+        _change(case.thing)
+        os.chown(case.thing, *((os.geteuid() + 1, -1) if what == 'owner' else (-1, OTHER_GROUPS[0])))
+        case.thing.chmod(mode)
+        before = case.thing.stat()
+        _write_program(tmp_path / AGENT / 'programs' / 'cp', CP_FOR_OTHERS % (shutil.which('cp'), 'chown %d' % os.geteuid() if what == 'owner' else 'chgrp %d' % os.getegid()))
+        output = await run(shell, command, case.values)
+        (tmp_path / AGENT / 'programs' / 'cp').unlink()
+        now = case.thing.stat()
+        assert (now.st_uid, now.st_gid, now.st_mode) == (before.st_uid, before.st_gid, before.st_mode), command
+        assert not list(tmp_path.rglob('*replaced*')), command
+        if mode == 0o440:
+            assert _is_refused(tmp_path, output) and case.thing.read_text() == 'after', command
+        else:
+            assert _get_exit_code(tmp_path) == 0 and _get_contents(case.thing) == case.whole, (command, (tmp_path / ERRORS).read_text())
+            assert not (tmp_path / ERRORS).read_text() and not _get_kept(tmp_path).exists(), command
+        checked += 1
+    assert checked >= 3, checked
 
 
 @pytest.mark.parametrize('shell', SHELLS)
@@ -1110,11 +1222,36 @@ async def test_a_backup_that_was_cut_short_is_none(executors, run, tmp_path, she
     assert len(pairs) >= 4, len(pairs)
 
 
+# New names, hidden ones too, and on Linux also some that are not UTF-8.
+NEW_NAMES = ['new', '.x', '..x', '...'] + [os.fsdecode(name) for name in (b'\xe9t', b'.\xe9t', b'..\xe9') if PLATFORM == 'linux']
+
+
+def _add_new_files(directory):
+    """In each of its directories, also in hidden ones. Returns their contents by their names."""
+    names = [os.path.normpath(os.path.join(inside, name)) for name in NEW_NAMES for inside in ('.', 'two words', 'two words/deep', '.hidden', '.hidden/.deep')]
+    for name in names:
+        (directory / name).write_text('new')
+    return dict.fromkeys(names, b'new')
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_whole_backup_takes_away_only_what_can_be_seen(executors, run, tmp_path, shell):
+    """What is new, whatever its name: it stays when it is hidden at the top of the directory or in something hidden there."""
+    (maker, command), = [pair for pair in _get_pairs(executors) if 'directory.sensitive.path' in _traits(pair[1])]
+    _write_watched(tmp_path)
+    case = await _back_up(run, maker, command, tmp_path, shell)
+    assert case.backup.name.endswith(WHOLE), case.backup
+    _change(case.thing)
+    new = _add_new_files(case.thing)
+    await run(shell, command, case.values)
+    assert _get_exit_code(tmp_path) == 0 and _get_contents(case.thing) == {**case.whole, **{name: text for name, text in new.items() if name.startswith('.')}}
+
+
 @pytest.mark.parametrize('what', [pytest.param('closed', marks=AS_USER), pytest.param('closed directory', marks=AS_USER), 'socket'])
 @pytest.mark.parametrize('shell', SHELLS)
 async def test_a_directory_keeps_what_its_backup_does_not_have(executors, run, tmp_path, monkeypatch, shell, what):
     """Something in the directory that cannot be packed, as the first, in the middle and as the last. The backup says so. What is in it is
-    put back, and everything else stays."""
+    put back, and everything else stays, whatever its name."""
     (maker, command), = [pair for pair in _get_pairs(executors) if 'directory.sensitive.path' in _traits(pair[1])]
     for name in ('0', 'm', 'z', 'two words/m'):
         _write_watched(tmp_path)
@@ -1135,8 +1272,7 @@ async def test_a_directory_keeps_what_its_backup_does_not_have(executors, run, t
         assert case.backup.name.endswith(PART), (name, case.backup)
         for path in whole:
             (directory / path).write_text('after')
-        (directory / 'new').write_text('new')
-        (directory / 'two words' / 'new').write_text('new')
+        new = _add_new_files(directory)
         await run(shell, command, case.values)
         assert _get_exit_code(tmp_path) == 0 and 'may not hold everything' in (tmp_path / ERRORS).read_text(), (name, (tmp_path / ERRORS).read_text())
         if what == 'socket':
@@ -1146,7 +1282,64 @@ async def test_a_directory_keeps_what_its_backup_does_not_have(executors, run, t
             odd.chmod(0o700)
             assert closed.read_text() == 'secret'
             _remove(odd)
-        assert _get_contents(directory) == {**whole, 'new': b'new', 'two words/new': b'new'}, name
+        assert _get_contents(directory) == {**whole, **new}, name
+
+
+@pytest.mark.parametrize('says', ['cat', 'mount'])
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_directory_with_a_disk_in_it_stays_as_it_is(executors, run, tmp_path, shell, says):
+    """What is on another disk cannot be renamed. The list of the disks is in /proc, where a space is \\040, or it comes from mount."""
+    (maker, command), = [pair for pair in _get_pairs(executors) if 'directory.sensitive.path' in _traits(pair[1])]
+    path_trait, = _traits(maker.test)
+    for inside, name in itertools.product(('', 'two words'), (b'two words', b'one\\two', b'\xe9')):
+        _write_watched(tmp_path)
+        directory = tmp_path / 'work' / 'directory' / inside
+        backup = (await run(shell, maker.test, {path_trait: directory})).strip().split('>')[-1]
+        disk = os.path.join(os.fsencode(os.path.realpath(directory)), name)
+        lines = {'mount': b'disk on / (any)\ndisk on %s (any)\n' % disk,
+                 'cat': b'disk / any rw 0 0\ndisk %s any rw 0 0\n' % disk.replace(b'\\', b'\\134').replace(b' ', b'\\040')}[says]
+        (tmp_path / AGENT / 'disks').write_bytes(lines)
+        show = 'exec /bin/cat "$HOME/disks"'
+        _write_program(tmp_path / AGENT / 'programs' / 'mount', '#!/bin/sh\n%s\n' % (show if says == 'mount' else 'exit 1'))
+        _write_program(tmp_path / AGENT / 'programs' / 'cat', '#!/bin/sh\n[ "$1" != /proc/self/mounts ] || %s\nexec /bin/cat "$@"\n' % (show if says == 'cat' else 'exit 1'))
+        _change(directory)
+        before = _get_files(tmp_path)
+        output = await run(shell, command, {path_trait: directory, 'directory.sensitive.backup': backup})
+        assert backup and _is_refused(tmp_path, output) and _get_files(tmp_path) == before, (disk, (tmp_path / ERRORS).read_text())
+        assert 'something is mounted' in (tmp_path / ERRORS).read_text()
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_directory_with_something_that_cannot_be_moved_stays_as_it_is(executors, run, tmp_path, shell):
+    """The last thing that would be put aside. The others are in their places again, and no rest is there."""
+    (maker, command), = [pair for pair in _get_pairs(executors) if 'directory.sensitive.path' in _traits(pair[1])]
+    _write_watched(tmp_path)
+    case = await _back_up(run, maker, command, tmp_path, shell)
+    _change(case.thing)
+    last = sorted(path for path in case.thing.iterdir() if not path.name.startswith('.'))[-1]
+    _write_program(tmp_path / AGENT / 'programs' / 'mv', '#!/bin/sh\n[ "$2" != "%s" ] || exit 1\nexec /bin/mv "$@"\n' % last)
+    before = _get_files(tmp_path)
+    assert _is_refused(tmp_path, await run(shell, command, case.values)) and _get_files(tmp_path) == before, (tmp_path / ERRORS).read_text()
+
+
+@pytest.mark.skipif(PLATFORM != 'darwin', reason='only macOS has these rules')
+@pytest.mark.parametrize('shell', SHELLS)
+async def test_a_directory_that_nobody_may_delete_leaves_no_rest(executors, run, tmp_path, shell):
+    """The backup has the rule too. Whether it can be put back or not, the place where the command works is gone after that."""
+    (maker, command), = [pair for pair in _get_pairs(executors) if 'directory.sensitive.path' in _traits(pair[1])]
+    for inside in ('two words', 'two words/deep'):
+        _write_watched(tmp_path)
+        closed = tmp_path / 'work' / 'directory' / inside
+        subprocess.run(['chmod', '+a', 'everyone deny delete', str(closed)], check=True)
+        try:
+            case = await _back_up(run, maker, command, tmp_path, shell)
+            _change(case.thing)
+            before = _get_contents(case.thing)
+            output = await run(shell, command, case.values)
+            assert not (case.thing / LOCK).exists(), (inside, (tmp_path / ERRORS).read_text())
+            assert _get_contents(case.thing) == (before if _is_refused(tmp_path, output, False) else case.whole), inside
+        finally:
+            subprocess.run(['chmod', '-RN', str(tmp_path / 'work')], check=True)
 
 
 @pytest.mark.parametrize('watched', ['tmp', 'tmp/sensitive_file_backups', 'work/../tmp', 'work/link', 'tmp/'])

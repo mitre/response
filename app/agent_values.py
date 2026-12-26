@@ -26,10 +26,14 @@ The name of a backup says what it is, because nobody can see that later. tests/t
 A command that puts a backup back loses nothing, whenever it ends:
 - It first makes everything ready in or beside the place that it is for, on the same disk. If something is wrong until then, it changes
   nothing, says why in one line and fails. After that it only renames, and what was there before is removed at the end. A file is written
-  over only on Windows, or where nothing can be renamed. Then the whole backup is beside it, or what was in the file is saved first.
+  over only on Windows, where nothing can be renamed, or where a new file would have another owner or group. Then the whole backup is
+  beside it, or what was in the file is saved first.
 - Only a directory whose backup is .whole loses what the backup does not have. With any other backup that stays.
 - It works with the backup in a directory of its own, sensitive_files_not_put_back, and brings it back when all is done. The clean-up
-  of an operation removes only the directory with the other backups.
+  of an operation removes only the directory with the other backups. For sh each user has one, because it is only used by its owner.
+- For sh it finds what is in a directory with * and .*, and leaves out . and .. itself. BusyBox does not find a name that is not UTF-8 with
+  a set of characters like [!.].
+- For sh gzip looks at the checksum of a packed directory first, because the tar of macOS does not.
 - It refuses a path that is a link now, a directory that holds the backup itself, and one with another disk mounted in it.
 """
 import logging
