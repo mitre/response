@@ -12,6 +12,7 @@ import itertools
 import json
 import os
 import pathlib
+import pickle
 import re
 import resource
 import shutil
@@ -27,6 +28,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from app.objects.c_ability import Ability
 from app.objects.c_adversary import Adversary
 from app.objects.c_agent import Agent
 from app.objects.c_obfuscator import Obfuscator
@@ -43,9 +45,10 @@ from app.service.rest_svc import RestService
 from app.utility.base_planning_svc import BasePlanningService
 from app.utility.base_service import BaseService
 from app.utility.base_world import BaseWorld
-from plugins.response.app.agent_values import FORMS, HASH_OR_BACKUP, LINE, PROCESS_GUID, TEXT, WHOLE_NUMBER, get_traits_from_user, has_form
+from plugins.response.app.agent_values import BACKUP_TRAITS, FORMS, HASH_OR_BACKUP, LINE, PROCESS_GUID, TEXT, WHOLE_NUMBER, get_traits_from_user, has_form
+from plugins.response.app.requirements import reported_by_agent
 from plugins.response.app.requirements.base_requirement import BaseRequirement
-from plugins.response.app.response_svc import ResponseService
+from plugins.response.app.response_svc import HOSTS_ABILITY, ResponseService
 
 PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 ABILITY_FILES = glob.glob(os.path.join(PLUGIN_DIR, 'data', 'abilities', '**', '*.yml'), recursive=True)
@@ -1528,9 +1531,12 @@ async def test_an_operation_asks_every_requirement_of_the_plugin(services):
             operation = Operation(name='any', agents=[agent], adversary=Adversary(), planner=Planner(ignore_enforcement_modules=others), source=source)
             for trait in traits:
                 await knowledge_svc.add_fact(Fact(trait, reported, source=operation.id))
+            report = Link(command='', paw=agent.paw, ability=MagicMock(ability_id='any'), executor=executor)
+            operation.add_link(report)
             for match in requirement.relationship_match:
-                await knowledge_svc.add_relationship(Relationship(Fact(match['source'], given), match.get('edge'), Fact(match.get('target'), given),
-                                                                  origin=operation.id))
+                relationship = Relationship(Fact(match['source'], given), match.get('edge'), Fact(match.get('target'), given), origin=operation.id)
+                report.relationships.append(relationship)
+                await knowledge_svc.add_relationship(relationship)
             links = await planning_svc.generate_and_trim_links(agent, operation, [ability])
             sources = {match['source'] for match in requirement.relationship_match}
             assert {fact.value for link in links for fact in link.used if fact.trait in sources} == {given}, (ability.ability_id, requirement.module)
@@ -1538,3 +1544,156 @@ async def test_an_operation_asks_every_requirement_of_the_plugin(services):
             await data_svc.remove('agents', dict(paw=agent.paw))
     assert asked == REQUIREMENTS - {BaseRequirement.__module__}
     assert checked >= 22, checked
+
+
+async def test_only_an_agent_gets_a_backup_that_has_made_it_and_seen_the_change(services):
+    """Each ability that takes a backup asks both, whatever it is. Two agents have a backup of the same path, and one of them has reported
+    the change. The report still counts after a restart of the server."""
+    data_svc, planning_svc, checked = services['data_svc'], PlanningService(), 0
+    for ability in await data_svc.locate('abilities'):
+        for executor in ability.executors:
+            for backup_trait in set(_traits(executor.test)) & set(BACKUP_TRAITS):
+                path_trait, = set(_traits(executor.test)) - {backup_trait}
+                asks = [(requirement.module, match['source']) for requirement in ability.requirements for match in requirement.relationship_match]
+                assert (reported_by_agent.__name__, path_trait) in asks and ('plugins.stockpile.app.requirements.paw_provenance', backup_trait) in asks
+                agents = [await data_svc.store(Agent(paw=paw, group='blue', platform=executor.platform, executors=[executor.name], privilege='Elevated'))
+                          for paw in ('first', 'second')]
+                source = await data_svc.store(Source(name='any', facts=[Fact(path_trait, '/any')]))
+                operation = Operation(name='any', agents=agents, adversary=Adversary(), planner=Planner(), source=source)
+                await operation._init_source()
+                for agent, (edge, target) in itertools.product(agents, (('has_backup', backup_trait), ('has_property', 'has_been_modified'))):
+                    link = Link(command='', paw=agent.paw, ability=ability, executor=executor)
+                    operation.add_link(link)
+                    if edge == 'has_backup' or agent is agents[1]:
+                        value = agent.paw if edge == 'has_backup' else 'True'
+                        await link.create_relationships([Relationship(Fact(path_trait, '/any'), edge, Fact(target, value))], operation)
+                for chain in (operation.chain, pickle.loads(pickle.dumps(operation.chain))):
+                    operation.chain = [link for link in chain if link.ability.ability_id == ability.ability_id]
+                    links = {agent.paw: await planning_svc.generate_and_trim_links(agent, operation, [ability]) for agent in agents}
+                    assert {paw: [fact.value for link in found for fact in link.used if fact.trait == backup_trait] for paw, found in links.items()} == \
+                        {'first': [], 'second': ['second']}, ability.ability_id
+                checked += 1
+    assert checked >= 6, checked
+
+
+@pytest.fixture
+async def saved(services):
+    """A server that goes on with an operation of an earlier version: what the restores and the clean-up of the hosts file were then."""
+    abilities = await services['data_svc'].locate('abilities')
+    present = {ability.ability_id: copy.deepcopy(ability) for ability in abilities}
+    for ability in abilities:
+        for executor in ability.executors:
+            if set(_traits(executor.command)) & set(BACKUP_TRAITS):
+                executor.command = 'old ' + executor.command
+                ability.requirements = [requirement for requirement in ability.requirements if requirement.module != reported_by_agent.__name__]
+            if ability.ability_id == HOSTS_ABILITY:
+                executor.cleanup = ['old ' + executor.cleanup[0]]
+    return namedtuple('Saved', 'svc data_svc abilities present')(ResponseService(services), services['data_svc'], abilities, present)
+
+
+async def test_a_restore_that_waits_from_an_earlier_version_is_made_again(saved):
+    """In an operation and for an agent, before the agent gets it or a user agrees. Everything else stays, also in an operation that is over."""
+    states, checked = Link('', 'any', MagicMock(ability_id='any'), MagicMock()).states, 0
+    links = {}
+    for ability in saved.abilities:
+        for executor, state, is_collected in itertools.product(ability.executors, ('EXECUTE', 'PAUSE', 'SUCCESS', 'DISCARD'), (False, True)):
+            link = Link(command='', paw='first', ability=ability, executor=executor, status=states[state])
+            link.collect = link.get_current_timestamp() if is_collected else None
+            links[id(link)] = link, bool(set(_traits(executor.command)) & set(BACKUP_TRAITS)) and state in ('EXECUTE', 'PAUSE') and not is_collected
+    assert sum(is_taken for _, is_taken in links.values()) >= 12
+    for place in ('chain', 'potential_links', 'links', 'over'):
+        agent = await saved.data_svc.store(Agent(paw='first', group='blue'))
+        operation = Operation(name='any', agents=[agent], adversary=Adversary(), planner=Planner())
+        operation.finish = '2020-01-01T00:00:00Z' if place == 'over' else None
+        saved.data_svc.ram['operations'] = [operation]
+        copies = [copy.copy(link) for link, _ in links.values()]
+        setattr(agent if place == 'links' else operation, 'chain' if place == 'over' else place, list(copies))
+        before = [link.status for link in copies]
+        await saved.svc.renew_saved_commands()
+        after = getattr(agent if place == 'links' else operation, 'chain' if place == 'over' else place)
+        for link, status, (_, is_taken) in zip(copies, before, links.values()):
+            is_taken = is_taken and place != 'over'
+            assert link.status == (states['DISCARD'] if is_taken else status), (place, link.ability.ability_id)
+            assert any(link is other for other in after) == (not is_taken or place == 'links'), (place, link.ability.ability_id)
+            checked += 1
+        agent.links = []
+    assert checked >= 300, checked
+
+
+async def test_an_operation_makes_a_restore_again_that_was_taken_out(saved):
+    """With the present text. When the old one is only discarded and stays in the operation, the planner takes it for done."""
+    planning_svc, checked = PlanningService(), 0
+    for ability in saved.abilities:
+        for executor, present in zip(ability.executors, saved.present[ability.ability_id].executors):
+            for backup_trait in set(_traits(executor.test)) & set(BACKUP_TRAITS):
+                path_trait, = set(_traits(executor.test)) - {backup_trait}
+                agent = await saved.data_svc.store(Agent(paw='first', group='blue', platform=executor.platform, executors=[executor.name], privilege='Elevated'))
+                source = await saved.data_svc.store(Source(name='any', facts=[Fact(path_trait, '/any')]))
+                operation = Operation(name='any', agents=[agent], adversary=Adversary(), planner=Planner(), source=source)
+                await operation._init_source()
+                saved.data_svc.ram['operations'] = [operation]
+                report = Link(command='', paw=agent.paw, ability=MagicMock(ability_id='any'), executor=executor, status=0)
+                operation.add_link(report)
+                await report.create_relationships([Relationship(Fact(path_trait, '/any'), 'has_backup', Fact(backup_trait, 'value')),
+                                                   Relationship(Fact(path_trait, '/any'), 'has_property', Fact('has_been_modified', 'True'))], operation)
+                old, = await planning_svc.generate_and_trim_links(agent, operation, [ability])
+                operation.add_link(old)
+                now, state = saved.present[ability.ability_id], old.status
+                old.status = old.states['DISCARD']
+                assert not await planning_svc.generate_and_trim_links(agent, operation, [now])
+                old.status = state
+                await saved.svc.renew_saved_commands()
+                new, = await planning_svc.generate_and_trim_links(agent, operation, [now])
+                assert BaseWorld.decode_bytes(old.command).startswith('old ') and new.executor.command == present.command
+                await saved.data_svc.remove('agents', dict(paw=agent.paw))
+                checked += 1
+    assert checked >= 6, checked
+
+
+async def test_the_hosts_file_gets_the_present_clean_up(saved):
+    """Of a step that has run already, also when the clean-up waits for the agent. One that the agent has got stays."""
+    ability, = [ability for ability in saved.abilities if ability.ability_id == HOSTS_ABILITY]
+    for executor in ability.executors:
+        old = executor.cleanup[0]
+        new, = next(other.cleanup for other in saved.present[HOSTS_ABILITY].executors if (other.name, other.platform) == (executor.name, executor.platform))
+        chain = [Link(command='', paw='first', ability=ability, executor=copy.copy(executor), status=0),
+                 *(Link(command=BaseWorld.encode_string(old), paw='first', ability=ability, executor=copy.copy(executor), cleanup=1) for _ in range(2))]
+        chain[2].collect = chain[2].get_current_timestamp()
+        operation = Operation(name='any', agents=[], adversary=Adversary(), planner=Planner())
+        operation.chain = list(chain)
+        saved.data_svc.ram['operations'] = [operation]
+        await saved.svc.renew_saved_commands()
+        assert operation.chain == chain and chain[0].executor.cleanup == [new]
+        assert [BaseWorld.decode_bytes(link.command) for link in chain[1:]] == [_flatten(new), _flatten(old)]
+
+
+async def test_a_saved_ability_gets_the_requirements_of_this_version(saved):
+    """Core keeps those that it has. An ability of somebody else keeps its own."""
+    for ability in saved.abilities:
+        ability.requirements = []
+    other = await saved.data_svc.store(Ability(ability_id='other', name='other', requirements=[]))
+    for filename in ABILITY_FILES:
+        await saved.data_svc.load_ability_file(filename, BaseWorld.Access.BLUE)
+    await saved.svc.renew_requirements()
+    found = {ability.ability_id: [requirement.module for requirement in ability.requirements] for ability in await saved.data_svc.locate('abilities')}
+    assert found == {**{ability_id: [requirement.module for requirement in ability.requirements] for ability_id, ability in saved.present.items()}, 'other': []}
+    assert sum(map(bool, found.values())) >= 14 and other.requirements == []
+
+
+async def test_the_log_names_an_ability_that_does_not_ask_who_has_seen_the_change(saved, caplog, monkeypatch):
+    """A user can store an ability of this plugin in another form. It is theirs, so it stays."""
+    read = saved.data_svc.read_ability_file
+
+    async def read_changed(filename, access):
+        abilities = await read(filename, access)
+        for ability in abilities:
+            ability.requirements = []
+        return abilities
+
+    await saved.svc.renew_saved_commands()
+    assert 'may lose files' not in caplog.text
+    monkeypatch.setattr(saved.data_svc, 'read_ability_file', read_changed)
+    await saved.svc.renew_saved_commands()
+    named = [ability for ability in saved.abilities if any(set(_traits(executor.command)) & set(BACKUP_TRAITS) for executor in ability.executors)]
+    assert len(named) >= 2 and all(ability.ability_id in caplog.text for ability in named)
+    assert caplog.text.count('may lose files') == len(named)

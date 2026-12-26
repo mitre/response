@@ -3,6 +3,7 @@
 Run from the caldera root, e.g. ``python -m pytest plugins/response/tests``.
 """
 import copy
+import functools
 import glob
 import os
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ import pytest
 from app.utility.base_service import BaseService
 from app.utility.base_world import BaseWorld
 from plugins.response import hook
+from plugins.response.app.response_svc import ResponseService
 
 CORE_CONF = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..', 'conf', '*.yml'))
 AT_LEAST = 30  # settings that core ships; the rest of its files may differ per installation
@@ -37,7 +39,8 @@ def services(monkeypatch):
     monkeypatch.setattr(BaseService, '_services', {})
     adversary = SimpleNamespace(adversary_id='any', atomic_ordering=[])
     return dict(app_svc=MagicMock(), auth_svc=MagicMock(), rest_svc=MagicMock(), event_svc=MagicMock(observe_event=AsyncMock()),
-                data_svc=MagicMock(apply=AsyncMock(), locate=AsyncMock(return_value=[adversary])))
+                data_svc=MagicMock(apply=AsyncMock(), read_ability_file=AsyncMock(return_value=[]),
+                                   locate=AsyncMock(side_effect=lambda name, match=None: [adversary] if name == 'adversaries' else [])))
 
 
 async def start(services):
@@ -107,3 +110,14 @@ class TestStartWithoutSettings:
                 assert BaseWorld.get_config(name='agents', prop='deployments').count(hook.ELASTICAT_ABILITY) == 1
                 await hook.destroy(services)
                 assert hook.ELASTICAT_ABILITY not in BaseWorld.get_config(name='agents', prop='deployments')
+
+
+async def test_a_start_renews_what_an_earlier_version_has_saved(core_settings, services, monkeypatch):
+    """The commands before core goes on with its operations, and the requirements when core has read the abilities again."""
+    calls = []
+    for name in ('renew_saved_commands', 'renew_requirements'):
+        monkeypatch.setattr(ResponseService, name, AsyncMock(side_effect=functools.partial(calls.append, name)))
+    await hook.enable(services)
+    assert calls == ['renew_saved_commands']
+    await hook.expansion(dict(services, **BaseService.get_services()))
+    assert calls == ['renew_saved_commands', 'renew_requirements']

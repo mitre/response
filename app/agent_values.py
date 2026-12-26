@@ -47,12 +47,13 @@ LINE = re.compile(r'[^\r\n]+')  # core leaves out a line break, and the rest can
 # them like other quotes. A parser does not know the platform of the agent.
 TEXT = re.compile(r'(?!\s)[^\r\n\u201c-\u201e]+(?<!\s)')
 PROCESS_ID_TRAIT = 'host.process.id'
+BACKUP_TRAITS = ('directory.sensitive.backup', 'file.backup.name')
 TIME_RANGE_TRAIT = 'sysmon.time.range'
 FORMS = {
     **dict.fromkeys((PROCESS_ID_TRAIT, 'host.process.childid', 'host.pid.unauthorized', 'host.port.unauthorized', 'remote.port.unauthorized',
                      TIME_RANGE_TRAIT), WHOLE_NUMBER),
     **dict.fromkeys(('host.process.guid', 'host.process.parentguid', 'investigate.process.guid', 'investigate.process.parent_guid'), PROCESS_GUID),
-    **dict.fromkeys(('directory.sensitive.backup', 'directory.sensitive.hash', 'file.backup.name', 'file.malicious.hash', 'file.sensitive.hash'), HASH_OR_BACKUP),
+    **dict.fromkeys((*BACKUP_TRAITS, 'directory.sensitive.hash', 'file.malicious.hash', 'file.sensitive.hash'), HASH_OR_BACKUP),
     **dict.fromkeys(('directory.sensitive.path', 'file.search.directory', 'file.sensitive.path', 'host.malicious.file', 'host.new.schtask',
                      'remote.suspicious.url'), TEXT),
     **dict.fromkeys(('host.new.cronjob', 'host.user.name'), LINE),
@@ -63,6 +64,11 @@ def get_traits_from_user(ability):
     """The traits that the requirements of an ability allow only from the fact source. A user may mean more than one thing with
     such a value, for example every file of a kind."""
     return {match['source'] for requirement in ability.requirements if requirement.module == source_fact.__name__ for match in requirement.relationship_match}
+
+
+def puts_back(command: str) -> bool:
+    """True if a command takes a backup that an agent has reported."""
+    return any('#{%s}' % trait in command for trait in BACKUP_TRAITS)
 
 
 def cut(trait: str, value: str) -> str:

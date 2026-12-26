@@ -12,7 +12,7 @@ behavior for this plugin, but this had been changed due to potential user confus
 
 The abilities "Backup Sensitive Files", "Backup Sensitive Directories", "Backup Bash Profiles" and "Backup Powershell Profiles" keep a copy of what a user watches, and "Restore File Backup" and "Restore Modified Sensitive Directory" put it back when it has changed. A backup is on the computer that it is from, in `/tmp/sensitive_file_backups` or `C:\Users\Public\sensitive_file_backups`, until the clean-up of the operation.
 
-- **An agent puts something back only with a backup that it has made itself.**
+- **Only the agent that has reported a change puts something back,** with a backup that it has made itself.
 - **A restore first makes everything ready beside the present content.** If the backup is damaged, the disk is full, or the path is a link now, it changes nothing, says why in one line and fails. It needs free space for one more copy.
 - **The name of a backup says what it is.** `.whole` is a whole copy and `.empty` one of an empty file. A directory with something in it that the agent cannot read has a backup with `.part` in its name.
 - **A whole backup makes a directory as it was,** so visible files that are new since then are removed. Hidden files at the top of the directory stay. With a `.part` backup nothing is removed: what it has is put back, and everything else stays.

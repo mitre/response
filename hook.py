@@ -16,6 +16,7 @@ async def enable(services):
     BaseWorld.apply_config('response', BaseWorld.strip_yml('plugins/response/conf/response.yml')[0])
     response_svc = ResponseService(services)
     await services.get('data_svc').apply('processtrees')
+    await response_svc.renew_saved_commands()
     app = services.get('app_svc').application
     app.router.add_route('GET', '/plugin/responder/gui', response_svc.splash)
     app.router.add_route('POST', '/plugin/responder/update', response_svc.update_responder)
@@ -31,6 +32,7 @@ async def enable(services):
 async def expansion(services):
     response_svc = services.get('response_svc')
     await response_svc.apply_adversary_config()
+    await response_svc.renew_requirements()
 
 
 async def destroy(services):

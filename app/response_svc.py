@@ -1,4 +1,5 @@
 import asyncio
+import glob
 import json
 import re
 import uuid
@@ -16,9 +17,12 @@ from app.objects.c_source import Source
 from app.objects.secondclass.c_result import Result
 from app.utility.base_planning_svc import BasePlanningService
 from app.utility.base_service import BaseService
-from plugins.response.app.agent_values import PROCESS_ID_TRAIT, TIME_RANGE_TRAIT, get_traits_from_user, has_form
+from plugins.response.app.agent_values import PROCESS_ID_TRAIT, TIME_RANGE_TRAIT, get_traits_from_user, has_form, puts_back
 from plugins.response.app.c_processtree import ProcessTree
+from plugins.response.app.requirements import reported_by_agent
 
+ABILITY_FILES = 'plugins/response/data/abilities/**/*.yml'
+HOSTS_ABILITY = '2ca64acd-dc12-4cc8-b78a-6a182508a50b'  # its clean-up puts a backup back
 DEFAULT_SEARCH_TIME_RANGE = 600000  # in milliseconds, for a configuration without a valid search_time_range_msecs
 
 
@@ -153,6 +157,61 @@ class ResponseService(BaseService):
                 status=str(link.status)
             )
             await contact_svc._save(new_result)
+
+    async def renew_saved_commands(self) -> None:
+        """Call it before a saved operation goes on. An earlier version made commands that can lose files when they put a backup back.
+        One that no agent has got yet is taken out of its operation, and the planner makes it again. The clean-up of the hosts file gets
+        its present text, also for a step that has run already."""
+        abilities = await self._read_abilities()
+        for ability in abilities.values():
+            if any(puts_back(executor.command) for executor in ability.executors) and \
+                    reported_by_agent.__name__ not in [requirement.module for requirement in ability.requirements]:
+                self.log.warning('The ability %s (%s) is not the one of this version. It may lose files when it puts a backup back.',
+                                 ability.name, ability.ability_id)
+        for operation in await self.data_svc.locate('operations', match=dict(finish=None)):
+            for links in (operation.chain, operation.potential_links):
+                outdated = [link for link in links if self._is_outdated_restore(link, abilities)]
+                for link in outdated:
+                    link.status = link.states['DISCARD']  # a planner may wait for it
+                    self.log.info('Took command %s out of operation %s, because an earlier version made it. The operation makes it again, '
+                                  'unless a user had added it.', link.id, operation.name)
+                links[:] = [link for link in links if not any(link is other for other in outdated)]
+            for link in operation.chain:
+                self._renew_clean_up_of_hosts(link, abilities)
+        for agent in await self.data_svc.locate('agents'):
+            for link in agent.links:
+                if self._is_outdated_restore(link, abilities):
+                    link.status = link.states['DISCARD']
+                    self.log.warning('Agent %s does not get command %s, because an earlier version made it. Give it the command again.', agent.paw, link.id)
+
+    async def renew_requirements(self) -> None:
+        """Call it when the abilities are loaded. Core keeps the requirements of an ability that is in its saved state."""
+        for ability_id, ability in (await self._read_abilities()).items():
+            for stored in await self.data_svc.locate('abilities', match=dict(ability_id=ability_id)):
+                stored.requirements = ability.requirements
+
+    async def _read_abilities(self):
+        """The abilities as the files of this plugin have them now."""
+        return {ability.ability_id: ability for filename in glob.glob(ABILITY_FILES, recursive=True)
+                for ability in await self.data_svc.read_ability_file(filename, self.Access.BLUE)}
+
+    @staticmethod
+    def _is_open(link):
+        return not link.collect and link.status in (link.states['EXECUTE'], link.states['PAUSE'])
+
+    def _is_outdated_restore(self, link, abilities):
+        ability = abilities.get(link.ability.ability_id)
+        return bool(ability) and not link.cleanup and self._is_open(link) and puts_back(link.executor.command) and \
+            link.executor.command not in [executor.command for executor in ability.executors]
+
+    def _renew_clean_up_of_hosts(self, link, abilities):
+        if link.ability.ability_id != HOSTS_ABILITY:
+            return
+        for executor in abilities[HOSTS_ABILITY].executors:
+            if (executor.name, executor.platform) == (link.executor.name, link.executor.platform):
+                link.executor.cleanup = list(executor.cleanup)
+                if link.cleanup and self._is_open(link):
+                    link.command = self.encode_string(self.decode_bytes(self.encode_string(executor.cleanup[0])))
 
     async def get_available_agents(self, agent_to_match):
         await self.refresh_blue_agents_abilities()
