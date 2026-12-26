@@ -21,6 +21,7 @@ async def enable(services):
     app.router.add_route('POST', '/api/v2/plugins/response/update', response_svc.update_responder)
     app.router.add_route('GET', '/api/v2/plugins/response/adversaries', response_svc.response_adversaries)
     app.router.add_route('GET', '/api/v2/plugins/response/abilities', response_svc.response_abilities)
+    app.router.add_route('GET', '/api/v2/plugins/response/processtrees', response_svc.response_processtrees)
 
     _register_agent(ELASTICAT_ABILITY)
 

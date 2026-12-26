@@ -4,6 +4,7 @@ Run from the caldera root, e.g. ``python -m pytest plugins/response/tests``.
 """
 import copy
 import glob
+import json
 import os
 from unittest.mock import AsyncMock, MagicMock
 
@@ -14,7 +15,10 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from app.api.v2 import make_app, request_size_middleware
 from app.api.v2.security import pass_option_middleware
+from app.objects.c_ability import Ability
 from app.objects.c_adversary import Adversary
+from app.objects.secondclass.c_executor import Executor
+from app.objects.secondclass.c_link import Link
 from app.service.app_svc import AppService
 from app.service.auth_svc import AuthService
 from app.service.contact_svc import ContactService
@@ -28,6 +32,7 @@ from app.service.rest_svc import RestService
 from app.utility.base_service import BaseService
 from app.utility.base_world import BaseWorld
 from plugins.response import hook
+from plugins.response.app.c_processtree import ProcessTree
 from plugins.response.app.response_svc import ResponseService
 from server import init_swagger_documentation
 
@@ -35,10 +40,12 @@ CALDERA_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..
 API_KEYS = dict(red='ADMIN123', blue='BLUEADMIN123')  # as set in conf/default.yml
 UPDATE = '/api/v2/plugins/response/update'
 ADVERSARIES = '/api/v2/plugins/response/adversaries'
+PROCESSTREES = '/api/v2/plugins/response/processtrees'
 ROUTES = [
     ('POST', UPDATE),
     ('GET', ADVERSARIES),
     ('GET', '/api/v2/plugins/response/abilities'),
+    ('GET', PROCESSTREES),
 ]
 
 
@@ -154,3 +161,22 @@ async def test_a_change_needs_an_adversary(responder_client, body):
     assert '`adversary_id`' in (await resp.json())['error']
     assert BaseWorld._app_configuration == before
     ResponseService._save_configurations.assert_not_called()
+
+
+@pytest.mark.parametrize('team', sorted(API_KEYS))
+async def test_process_trees_are_those_that_the_team_may_see(responder_client, team):
+    """The same list as in the store of core, each with its processes and their links."""
+    data_svc, executor = BaseService.get_service('data_svc'), Executor(name='psh', platform='windows', command='whoami')
+    ability = Ability(ability_id='any', name='any', executors=[executor])
+    for access in BaseWorld.Access:
+        tree = ProcessTree(host=access.name, ptree_id=access.value + 1)
+        tree.access = access
+        await tree.add_processnode('guid-%s' % access.name, 7, Link(command='d2hvYW1p', paw=access.name, ability=ability, executor=executor))
+        await data_svc.store(tree)
+    may_see = (BaseWorld.Access.APP, BaseWorld.Access[team.upper()])
+
+    resp = await _call(responder_client, 'GET', PROCESSTREES, headers=dict(KEY=API_KEYS[team]))
+    assert resp.status == 200
+    shown = await resp.json()
+    assert [list(tree['guid_to_processnode_map']) for tree in shown] == [['guid-%s' % access.name] for access in BaseWorld.Access if access in may_see]
+    assert shown == json.loads(json.dumps([tree.display for tree in await data_svc.locate('processtrees') if tree.access in may_see]))
