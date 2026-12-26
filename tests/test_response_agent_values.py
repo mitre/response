@@ -1493,6 +1493,71 @@ def _without_functions(command):
     return kept + command[at:]
 
 
+def _get_missing_step(command, steps):
+    """The first of these parts of a command that does not come after the others, or nothing. White space does not count."""
+    command, at = ''.join(command.split()), 0
+    for step in [''.join(step.split()) for step in steps]:
+        if step not in command[at:]:
+            return step
+        at = command.index(step, at) + len(step)
+
+
+# What a command for PowerShell does to lose nothing, in its order. Nobody can run it here, so that each of these steps is only sure to be
+# there when it stands in one of these lists. $backup -like and $name -like say what kind of backup it is.
+WAYS_BACK = {
+    'a file': [
+        "$there.LinkType -eq 'SymbolicLink')) { stop_here ",
+        'Copy-Item -LiteralPath $backup -Destination $new -Force -EA silentlycontinue; if (-not $?) { stop_here ',
+        "if ($there -and ", " -notlike '*.whole' -and ", " -notlike '*.empty') { ", 'replaced$number") { ', '$number = $number + 1; }; $saved = ',
+        'Copy-Item -LiteralPath $filepath -Destination $saved -Force -EA silentlycontinue; if (-not $?) { stop_here ',
+        'Copy-Item -LiteralPath $new -Destination $filepath -Force -EA silentlycontinue; if (-not $?) { echo "Not put back: ', 'exit 1; }; ',
+        'Remove-Item -LiteralPath $new -Force'],
+    'a directory': [
+        'if ($holds) { stop_here ', '(Get-FileHash -LiteralPath $backup).Hash -ne $matches[1]) { stop_here ', '$links -contains $there.LinkType)) { stop_here ',
+        '$links -contains $_.LinkType }) { stop_here ', 'if (Test-Path -LiteralPath $stage) { stop_here ', 'if (-not $made) { stop_here ',
+        'if (-not (Test-Path -LiteralPath "$stage\\old")) { undo ',
+        'try { Expand-Archive -LiteralPath $backup -DestinationPath "$stage\\new" -ErrorAction Stop; } catch { undo ',
+        'if (Test-Path -LiteralPath "$stage\\new\\%s") { undo ' % LOCK_ON_WINDOWS,
+        "if ($name -like '*.whole.zip') { foreach ($thing in @(Get-ChildItem -LiteralPath $directory | Where-Object { $_.Name -ne '%s' })) { "
+        'Move-Item -LiteralPath $thing.FullName -Destination "$stage\\old" -EA silentlycontinue -Force; if (-not $?) { undo ' % LOCK_ON_WINDOWS,
+        'ask_if_it_fits "$stage\\new" $directory; put_back "$stage\\new" $directory "$stage\\old"; Remove-Item -LiteralPath $stage -Recurse'],
+}
+FUNCTIONS_FOR_A_DIRECTORY = [
+    'function move_back { foreach ($thing in @(Get-ChildItem -LiteralPath "$stage\\old" -Force -EA silentlycontinue)) { '
+    'if (-not (Test-Path -LiteralPath "$directory\\$($thing.Name)")) { Move-Item -LiteralPath $thing.FullName -Destination $directory ',
+    'function fail($why) { move_back; echo "Not everything was put back, because $why. ', 'exit 1; }; ',
+    'function undo($why) { move_back; if (Get-ChildItem -LiteralPath "$stage\\old" -Force -EA silentlycontinue) { fail $why; }; Remove-Item -LiteralPath $stage ', 'stop_here ',
+    'function ask_if_it_fits($from, $to) { foreach ($thing in @(Get-ChildItem -LiteralPath $from -Force)) { $other = Get-Item -LiteralPath "$to\\$($thing.Name)" -Force ',
+    'if ($other -and $other.PSIsContainer -ne $thing.PSIsContainer) { undo ', 'if ($other -and $thing.PSIsContainer) { ask_if_it_fits $thing.FullName $other.FullName; }',
+    'function put_back($from, $to, $aside) { foreach ($thing in @(Get-ChildItem -LiteralPath $from -Force)) { $place = "$to\\$($thing.Name)"; if ($thing.PSIsContainer) { ',
+    'if (-not (Test-Path -LiteralPath $place)) { fail ', 'put_back $thing.FullName $place "$aside\\$($thing.Name)"; } else { ',
+    'if (Test-Path -LiteralPath $place) { New-Item -ItemType Directory -Force -Path $aside ', 'Move-Item -LiteralPath $place -Destination $replaced ', 'if (-not $?) { fail ',
+    'Move-Item -LiteralPath $thing.FullName -Destination $place ', 'if (-not $?) { if ((Test-Path -LiteralPath $replaced) -and -not (Test-Path -LiteralPath $place)) { '
+    'Move-Item -LiteralPath $replaced -Destination $place ', 'fail ']
+WITH_A_NAME = ['if ($backup -ne "$kept\\$name") { New-Item -ItemType Directory -Force -Path $kept | Out-Null; Move-Item -LiteralPath $backup -Destination "$kept\\$name" ',
+               'if ($?) { $backup = "$kept\\$name"; }', 'Remove-Item -LiteralPath $',
+               'if ($backup -eq "$kept\\$name") { Move-Item -LiteralPath $backup -Destination "$backups\\$name" ']
+ZIP_IS_WHOLE = ['if (Test-Path -LiteralPath "$directory\\%s") { Write-Error "No backup of ' % LOCK_ON_WINDOWS, 'return; }; ',
+                '$failed = $null; $unread = $null; ', 'Compress-Archive ', '-ErrorVariable failed; } catch { $failed = $_; ',
+                "[System.IO.Compression.ZipFile]::OpenRead($zip); ", "$end = 'part'; } catch { $end = ''; }; "]
+
+
+async def test_a_powershell_command_sets_what_it_reads_and_reads_what_it_sets(executors):
+    """Each command for PowerShell that makes a backup or puts one back. PowerShell takes a name that nobody has set for nothing, without an
+    error. A name that nobody reads belongs to a question that is not asked."""
+    commands = {command for executor, command in _get_restores(executors, ['psh', 'pwsh'])} | \
+        {executor.test for _, executor in executors if executor.name in ('psh', 'pwsh') and _get_backup_configs(executor)}
+    for command in map(_flatten, commands):
+        sets = r'(?i)(\$(\w+) = |-ErrorVariable \+?(\w+)|foreach \(\$(\w+) in )'
+        has = {name.lower() for names in re.findall(sets, command) for name in names[1:] if name} | \
+            {name.lower() for names in re.findall(r'function \w+\(([^)]*)\)', command) for name in re.findall(r'\w+', names)}
+        reads = {name.lower() for name in re.findall(r'\$(\w+)', re.sub(sets, '', command))} - {'_', 'null', 'matches', 'profile', 'pshome'}
+        assert has == reads, command
+        functions = re.findall(r'function (\w+)', command)
+        assert not [name for name in functions if len(re.findall(r'\b%s\b' % name, command)) < 2], command
+    assert len(commands) >= 6, len(commands)
+
+
 async def test_a_powershell_command_looks_at_a_backup_before_it_changes_something(executors):
     """Each command for PowerShell that puts a backup back, also a clean-up. PowerShell is not here to run it, so this asks for one way
     to write it: the look at the size of the backup comes first, what is unpacked goes to a place of its own, what is copied or moved is
@@ -1514,9 +1579,11 @@ async def test_a_powershell_command_looks_at_a_backup_before_it_changes_somethin
             assert re.search(r'try \{\s*$', command[:unpacked.start()]), command
             only_whole = steps.index("if ($name -like '*.whole.zip')")
             assert steps.index('undo "the backup cannot be unpacked whole"') < only_whole < steps.index('"$stage\\old" -EA silentlycontinue -Force'), command
-            for question in ('$holds', '$links -contains $there.LinkType', "$links -contains $_.LinkType", 'Get-FileHash'):
-                assert question in steps[:steps.index('Expand-Archive')], (question, command)
         assert "'SymbolicLink'" in command, command
+        is_directory = 'Expand-Archive' in command
+        assert not _get_missing_step(steps, WAYS_BACK['a directory' if is_directory else 'a file']), command
+        assert not is_directory or not _get_missing_step(command, FUNCTIONS_FOR_A_DIRECTORY), command
+        assert '$name' not in command or not _get_missing_step(steps, WITH_A_NAME), command
     assert len(restores) >= 3, len(restores)
 
 
@@ -1536,7 +1603,8 @@ async def test_a_powershell_command_keeps_or_reports_a_copy_only_when_it_has_wor
             for question in ('$end', '-not $failed', '-not $unread', '$_.LinkType', '$packed.Count -eq $files.Count', '$size -eq '):
                 assert question in condition, (question, command)
             assert re.search(r'\} else \{\s*Remove-Item -LiteralPath \$zip -Force', command) and LOCK_ON_WINDOWS in command, command
-            assert command.count("'whole'") == 1, command
+            assert command.count("'whole'") == 1 and not _get_missing_step(command, ZIP_IS_WHOLE), command
+            assert len(re.findall(r'\+unread', command)) == len(re.findall('Get-ChildItem', command[command.index('$unread = $null'):])) == 2, command
         names = re.findall(r'''if \(\$\?\) \{ \$output = "\$\(\$output\)[^>]*>([^`]*)`n"; \};''', command)
         assert len(names) == command.count('$output = "') == (command not in [_flatten(executor.test) for executor in of_clean_up]), command
         assert all(name in re.findall(r'-NewName "?([^";]*)', command) for name in names), command
@@ -1710,7 +1778,7 @@ async def test_an_operation_puts_back_what_a_user_names(services, run, tmp_path,
 
 async def test_an_operation_asks_every_requirement_of_the_plugin(services):
     """Each requirement by itself, for every ability that has it. What the user gave in the fact source, with the relationship that
-    the requirement asks for, goes into the command. What only an agent has reported does not."""
+    the requirement asks for, goes into the command. What only an agent has reported does not, also not with another relationship."""
     data_svc, knowledge_svc, planning_svc, asked, checked = services['data_svc'], services['knowledge_svc'], PlanningService(), set(), 0
     for ability in await data_svc.locate('abilities'):
         for requirement, executor in itertools.product(ability.requirements, ability.executors):
@@ -1730,6 +1798,10 @@ async def test_an_operation_asks_every_requirement_of_the_plugin(services):
                 relationship = Relationship(Fact(match['source'], given), match.get('edge'), Fact(match.get('target'), given), origin=operation.id)
                 report.relationships.append(relationship)
                 await knowledge_svc.add_relationship(relationship)
+                for edge, target in (('other', match.get('target')), (match.get('edge'), 'other')) if match.get('edge') else ():
+                    relationship = Relationship(Fact(match['source'], reported), edge, Fact(target, given), origin=operation.id)
+                    report.relationships.append(relationship)
+                    await knowledge_svc.add_relationship(relationship)
             links = await planning_svc.generate_and_trim_links(agent, operation, [ability])
             sources = {match['source'] for match in requirement.relationship_match}
             assert {fact.value for link in links for fact in link.used if fact.trait in sources} == {given}, (ability.ability_id, requirement.module)
