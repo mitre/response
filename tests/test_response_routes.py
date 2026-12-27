@@ -40,10 +40,11 @@ API_KEYS = dict(red='ADMIN123', blue='BLUEADMIN123')  # as set in conf/default.y
 UPDATE = '/api/v2/plugins/response/update'
 ADVERSARIES = '/api/v2/plugins/response/adversaries'
 PROCESSTREES = '/api/v2/plugins/response/processtrees'
+ABILITIES = '/api/v2/plugins/response/abilities'
 ROUTES = [
     ('POST', UPDATE),
     ('GET', ADVERSARIES),
-    ('GET', '/api/v2/plugins/response/abilities'),
+    ('GET', ABILITIES),
     ('GET', PROCESSTREES),
 ]
 
@@ -79,13 +80,19 @@ async def responder_client(monkeypatch, isolated_registry):
 
     await app_svc.run_plugin_hook(hook.enable, plugin)
     await app_svc.plugin_routes.swap('response', plugin)
-    for filename in glob.glob(os.path.join('plugins', 'response', 'data', 'adversaries', '*.yml')):
+    for filename in _data_files('adversaries'):
         await data_svc.load_yaml_file(Adversary, filename, BaseWorld.Access.BLUE)
+    for filename in _data_files('abilities'):
+        await data_svc.load_ability_file(filename, BaseWorld.Access.BLUE)
 
     client = TestClient(TestServer(app_svc.application))
     await client.start_server()
     yield client
     await client.close()
+
+
+def _data_files(kind):
+    return glob.glob(os.path.join('plugins', 'response', 'data', kind, '**', '*.yml'), recursive=True)
 
 
 async def _call(client, method, path, headers):
@@ -131,6 +138,20 @@ async def test_each_shipped_adversary_can_be_chosen(responder_client):
         resp = await _call(responder_client, 'GET', ADVERSARIES, headers=dict(KEY=API_KEYS['blue']))
         assert (await resp.json())['auto_response'] == adversary.adversary_id
     assert ResponseService._save_configurations.call_count == len(adversaries)
+
+
+@pytest.mark.parametrize('team', sorted(API_KEYS))
+async def test_the_lists_hold_what_the_plugin_ships(responder_client, team):
+    """All of it, as in its data files, and nothing of another plugin."""
+    data_svc = BaseService.get_service('data_svc')
+    await data_svc.store(Adversary(adversary_id='other', name='of another plugin', plugin='other'))
+    await data_svc.store(Ability(ability_id='other', name='of another plugin', plugin='other'))
+    for kind, path, key in (('adversaries', ADVERSARIES, 'adversary_id'), ('abilities', ABILITIES, 'ability_id')):
+        shipped = [entry for file in _data_files(kind) for part in BaseWorld.strip_yml(file) for entry in (part if isinstance(part, list) else [part])]
+        shown = await (await _call(responder_client, 'GET', path, headers=dict(KEY=API_KEYS[team]))).json()
+        shown = shown[kind] if kind in shown else shown
+        assert len(shipped) >= 4
+        assert sorted((each[key], each['name']) for each in shown) == sorted((each['id'], each['name']) for each in shipped)
 
 
 @pytest.mark.parametrize('value', ['unknown', '', None, 7, [], {}])
