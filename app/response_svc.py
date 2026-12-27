@@ -200,18 +200,17 @@ class ResponseService(BaseService):
     async def process_child_process_links(self, links):
         child_guids = []
         for link in links:
-            for rel in link.relationships:
-                if rel.edge == 'has_childprocess_guid' and rel.target and rel.target.trait == 'host.process.guid':
-                    child_guids.append(rel.target.value)
-                    await self.add_link_to_process_tree(link)
-                    return child_guids
+            children = await self.get_info_from_child_process_link(link)
+            if children:
+                child_guids.extend(guid for _, guid, _ in children)
+                await self.add_link_to_process_tree(link)
         return child_guids
 
     async def add_link_to_process_tree(self, link, top_level=False):
         if top_level:
-            pid, guid, parent_guid = await self.get_info_from_top_level_process_link(link)
+            processes = [await self.get_info_from_top_level_process_link(link)]
         else:
-            pid, guid, parent_guid = await self.get_info_from_child_process_link(link)
+            processes = await self.get_info_from_child_process_link(link)
         processtree = await self.data_svc.locate('processtrees', match=dict(host=link.host))
         if not processtree:
             processtree = ProcessTree(link.host)
@@ -219,7 +218,8 @@ class ResponseService(BaseService):
         else:
             # we expect only 1 processtree per host
             processtree = processtree[0]
-        await processtree.add_processnode(guid, pid, link, parent_guid)
+        for pid, guid, parent_guid in processes:
+            await processtree.add_processnode(guid, pid, link, parent_guid)
 
     @staticmethod
     async def get_info_from_top_level_process_link(link):
@@ -235,21 +235,17 @@ class ResponseService(BaseService):
 
     @staticmethod
     async def get_info_from_child_process_link(link):
-        parent_guid = None
-        pid = None
-        guid = None
+        """Return a (pid, guid, parent guid) tuple for every child process found by the link."""
+        pids = []
+        guids = []
         for rel in link.relationships:
-            if rel.source.trait == 'host.process.guid' and rel.edge == 'has_childprocess_id' and \
-                    rel.target and rel.target.trait == 'host.process.id':
-                if not parent_guid:
-                    parent_guid = rel.source.value
-                pid = int(rel.target.value.strip())
-            elif rel.source.trait == 'host.process.guid' and rel.edge == 'has_childprocess_guid' and \
-                    rel.target and rel.target.trait == 'host.process.guid':
-                if not parent_guid:
-                    parent_guid = rel.source.value
-                guid = rel.target.value
-        return pid, guid, parent_guid
+            if rel.source.trait != 'host.process.guid' or not rel.target:
+                continue
+            if rel.edge == 'has_childprocess_id' and rel.target.trait == 'host.process.id':
+                pids.append(int(rel.target.value.strip()))
+            elif rel.edge == 'has_childprocess_guid' and rel.target.trait == 'host.process.guid':
+                guids.append((rel.target.value, rel.source.value))
+        return [(pid, guid, parent_guid) for pid, (guid, parent_guid) in zip(pids, guids)]
 
     async def run_ability_on_agent(self, blue_agent, red_agent_pid, ability_id, agent_facts, original_pid, relationships, op_type):
         links = await self.rest_svc.task_agent_with_ability(paw=blue_agent.paw, ability_id=ability_id,
