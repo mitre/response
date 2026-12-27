@@ -9,38 +9,23 @@ import os
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-import yaml
-from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from app.api.v2 import make_app, request_size_middleware
-from app.api.v2.security import pass_option_middleware
 from app.objects.c_ability import Ability
 from app.objects.c_adversary import Adversary
 from app.objects.secondclass.c_executor import Executor
 from app.objects.secondclass.c_link import Link
-from app.service.app_svc import AppService
-from app.service.auth_svc import AuthService
-from app.service.contact_svc import ContactService
-from app.service.data_svc import DataService
-from app.service.event_svc import EventService
-from app.service.file_svc import FileSvc
-from app.service.knowledge_svc import KnowledgeService
-from app.service.learning_svc import LearningService
-from app.service.planning_svc import PlanningService
-from app.service.rest_svc import RestService
 from app.utility.base_service import BaseService
 from app.utility.base_world import BaseWorld
-from plugins.response import hook
 from plugins.response.app.c_processtree import ProcessTree
 from plugins.response.app.response_svc import ResponseService
+from plugins.response.tests.core import build_core
 
-CALDERA_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 API_KEYS = dict(red='ADMIN123', blue='BLUEADMIN123')  # as set in conf/default.yml
 UPDATE = '/api/v2/plugins/response/update'
 ADVERSARIES = '/api/v2/plugins/response/adversaries'
-PROCESSTREES = '/api/v2/plugins/response/processtrees'
 ABILITIES = '/api/v2/plugins/response/abilities'
+PROCESSTREES = '/api/v2/plugins/response/processtrees'
 ROUTES = [
     ('POST', UPDATE),
     ('GET', ADVERSARIES),
@@ -57,35 +42,17 @@ def isolated_registry(monkeypatch):
 
 
 @pytest.fixture
-async def responder_client(monkeypatch, isolated_registry):
-    monkeypatch.chdir(CALDERA_ROOT)
+async def responder_client(monkeypatch):
     # update_responder saves the chosen adversary to conf/response.yml; leave the file as it is
     monkeypatch.setattr(ResponseService, '_save_configurations', AsyncMock())
-    for name in ('default', 'payloads', 'agents'):
-        with open(os.path.join('conf', '%s.yml' % name)) as f:
-            BaseWorld.apply_config('main' if name == 'default' else name, yaml.safe_load(f),
-                                   apply_hash=(name == 'default'))
-
-    app_svc, plugin = AppService(web.Application(middlewares=[pass_option_middleware, request_size_middleware])), web.Application()
-    data_svc = DataService()
-    file_svc = FileSvc()
-    monkeypatch.setattr(file_svc, '_save', MagicMock())  # keep the session key in memory
-    auth_svc = AuthService()
-    for service in (ContactService, EventService, KnowledgeService, LearningService, PlanningService, RestService):
-        service()
-    services = app_svc.get_services()
-    await auth_svc.apply(app_svc.application, auth_svc.get_config('users'))
-    await auth_svc.set_login_handlers(services)
-    app_svc.register_subapp('/api/v2', make_app(services))
-
-    await app_svc.run_plugin_hook(hook.enable, plugin)
-    await app_svc.plugin_routes.swap('response', plugin)
+    services = await build_core(monkeypatch)
+    data_svc = services['data_svc']
     for filename in _data_files('adversaries'):
         await data_svc.load_yaml_file(Adversary, filename, BaseWorld.Access.BLUE)
     for filename in _data_files('abilities'):
         await data_svc.load_ability_file(filename, BaseWorld.Access.BLUE)
 
-    client = TestClient(TestServer(app_svc.application))
+    client = TestClient(TestServer(services['app_svc'].application))
     await client.start_server()
     yield client
     await client.close()

@@ -44,7 +44,7 @@ def pytest_sessionfinish(session):
 def _imported_packages():
     """Every package outside the standard library that the server code or a test of this plugin imports."""
     packages = set()
-    for filename in glob.glob(os.path.join(PLUGIN_DIR, 'app', '**', '*.py'), recursive=True) + TEST_FILES:
+    for filename in glob.glob(os.path.join(PLUGIN_DIR, 'app', '**', '*.py'), recursive=True) + glob.glob(os.path.join(PLUGIN_DIR, 'tests', '*.py')):
         with open(filename, encoding='utf-8') as f:
             nodes = list(ast.walk(ast.parse(f.read())))
         names = [alias.name for node in nodes if isinstance(node, ast.Import) for alias in node.names]

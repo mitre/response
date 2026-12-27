@@ -5,32 +5,13 @@ which core sends for each address that it does not know, does not count. A value
 an address that is put together from pieces, nor a client of the page that has another name than `api` or `$api`.
 Nor does it know /api/docs, which only `server.py` adds."""
 import re
-from pathlib import Path
 
 import pytest
-from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 
-import app
-from app.api.rest_api import RestApi
-from app.api.v2 import make_app
-from app.service.app_svc import AppService
-from app.service.auth_svc import AuthService
-from app.service.contact_svc import ContactService
-from app.service.data_svc import DataService
-from app.service.event_svc import EventService
-from app.service.file_svc import FileSvc
-from app.service.knowledge_svc import KnowledgeService
-from app.service.learning_svc import LearningService
-from app.service.planning_svc import PlanningService
-from app.service.rest_svc import RestService
-from app.utility.base_service import BaseService
-from app.utility.base_world import BaseWorld
-from plugins.response import hook
+from plugins.response.tests.core import CALDERA, PLUGIN, build_core
 
-CALDERA = Path(app.__path__[0]).parent
-PLUGIN = Path(__file__).resolve().parents[1]
-NAME = hook.__name__.split('.')[1]
+NAME = PLUGIN.name
 PAGES = '.vue', '.js', '.html'
 FILLED_IN = re.compile(r'\$\{(?:[^{}]|\{[^{}]*\})*\}|%s')  # a value in an address: `/a/${b}` or '/a/%s'
 SAYS_HOW = r"""(?:\bapi\s*\.\s*(\w+)\(\s*|\badd_route\(\s*['"](\w+)['"],\s*)['"`]"""  # $api.get('/a') or add_route('GET', '/a')
@@ -67,25 +48,15 @@ def _find_addresses(files):
 
 
 @pytest.fixture
-async def has_address(monkeypatch):
-    """Whether Caldera with this plugin answers at an address."""
-    monkeypatch.setattr(BaseWorld, '_app_configuration', {})
-    monkeypatch.setattr(BaseService, '_services', {})
-    monkeypatch.chdir(CALDERA)
-    for section, file in dict(main='default', agents='agents', payloads='payloads').items():
-        BaseWorld.apply_config(section, BaseWorld.strip_yml('conf/%s.yml' % file)[0])
-    site, plugin = web.Application(), web.Application()
-    app_svc = AppService(site)
-    for service in (AuthService, ContactService, DataService, EventService, FileSvc, KnowledgeService, LearningService, PlanningService, RestService):
-        service()
-    services = app_svc.get_services()
-    await RestApi(services).enable()
-    app_svc.register_subapp('/api/v2', make_app(services))
-    await app_svc.run_plugin_hook(hook.enable, plugin)
-    await app_svc.plugin_routes.swap(NAME, plugin)
+async def app_svc(monkeypatch):
+    return (await build_core(monkeypatch))['app_svc']
 
+
+@pytest.fixture
+async def has_address(app_svc):
+    """Whether Caldera with this plugin answers at an address."""
     async def find(way, address):
-        found = await site.router.resolve(make_mocked_request(way, address))
+        found = await app_svc.application.router.resolve(make_mocked_request(way, address))
         return found.handler if found.http_exception is None else None
     web_page = await find('GET', '/no/such/address')
     assert web_page
@@ -95,7 +66,6 @@ async def has_address(monkeypatch):
         if page:
             return (CALDERA / 'plugins' / page[1] / 'gui' / 'views' / ('%s.vue' % page[1])).is_file()
         return not OLD.match(address) and any([await find(each, address) not in (None, web_page) for each in ([way] if way else WAYS)])
-    has.routes = {(route.method, route.resource.canonical) for route in app_svc.plugin_routes if route.method != 'HEAD'}
     return has
 
 
@@ -112,9 +82,10 @@ async def test_every_address_that_the_plugin_names_is_there(has_address):
     assert len(found) >= 8 and len([file for file, *_ in found if file.endswith(PAGES)]) >= 3
 
 
-async def test_every_route_of_the_plugin_is_in_its_place(has_address):
-    assert len(has_address.routes) >= 4
-    assert [route for route in has_address.routes if not route[1].startswith('/api/v2/plugins/%s/' % NAME)] == []
+async def test_every_route_of_the_plugin_is_in_its_place(app_svc):
+    addresses = {(route.method, route.resource.canonical) for route in app_svc.plugin_routes if route.method != 'HEAD'}
+    assert len(addresses) >= 4
+    assert [address for _, address in addresses if not address.startswith('/api/v2/plugins/%s/' % NAME)] == []
 
 
 @pytest.mark.parametrize('file, text', [(file, text) for file, texts in {
