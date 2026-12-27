@@ -199,3 +199,6 @@ async def test_process_trees_are_those_that_the_team_may_see(responder_client, t
     shown = await resp.json()
     assert [list(tree['guid_to_processnode_map']) for tree in shown] == [['guid-%s' % access.name] for access in BaseWorld.Access if access in may_see]
     assert shown == json.loads(json.dumps([tree.display for tree in await data_svc.locate('processtrees') if tree.access in may_see]))
+    for access in BaseWorld.Access:
+        resp = await _call(responder_client, 'GET', '%s?host=%s' % (PROCESSTREES, access.name), headers=dict(KEY=API_KEYS[team]))
+        assert [list(tree['guid_to_processnode_map']) for tree in await resp.json()] == ([['guid-%s' % access.name]] if access in may_see else [])

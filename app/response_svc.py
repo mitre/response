@@ -105,9 +105,11 @@ class ResponseService(BaseService):
         return web.json_response(res)
 
     async def response_processtrees(self, request):
-        """List the process trees that the caller's access matches."""
-        access = dict(access=tuple(await self.auth_svc.get_permissions(request)))
-        return web.json_response([tree.display for tree in await self.data_svc.locate('processtrees', match=access)])
+        """List the process trees that the caller's access matches, with `?host=` only those of this computer."""
+        match = dict(access=tuple(await self.auth_svc.get_permissions(request)))
+        if 'host' in request.query:
+            match['host'] = request.query['host']
+        return web.json_response([tree.display for tree in await self.data_svc.locate('processtrees', match=match)])
 
     @staticmethod
     async def register_handler(event_svc):
