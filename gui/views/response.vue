@@ -1,24 +1,44 @@
 <script setup>
 import { ref, onMounted, inject } from "vue";
+import { toast } from "bulma-toast";
 
 const $api = inject("$api");
 const adversaries = ref([]);
 const selectedAdversaryId = ref("");
 const abilities = ref([]);
 
+const tell = (message, type) => {
+  toast({ message, type, position: "bottom-right", dismissible: true, pauseOnHover: true, duration: 2000 });
+};
 const getAdversaries = async () => {
-  const { data } = await $api.get("/api/v2/plugins/response/adversaries");
-  adversaries.value = data.adversaries;
-  selectedAdversaryId.value = data.auto_response;
+  try {
+    const { data } = await $api.get("/api/v2/plugins/response/adversaries");
+    adversaries.value = data.adversaries;
+    selectedAdversaryId.value = data.auto_response;
+  } catch (error) {
+    tell("Error getting adversaries", "is-danger");
+    console.error(error);
+  }
 };
 const getAbilities = async () => {
-  const { data } = await $api.get("/api/v2/plugins/response/abilities");
-  abilities.value = data;
+  try {
+    const { data } = await $api.get("/api/v2/plugins/response/abilities");
+    abilities.value = data;
+  } catch (error) {
+    tell("Error getting abilities", "is-danger");
+    console.error(error);
+  }
 };
 const saveAutoResponse = async () => {
-  await $api.post("/api/v2/plugins/response/update", {
-    adversary_id: selectedAdversaryId.value,
-  });
+  try {
+    await $api.post("/api/v2/plugins/response/update", {
+      adversary_id: selectedAdversaryId.value,
+    });
+    tell("Saved Response!", "is-success");
+  } catch (error) {
+    tell("Error saving response", "is-danger");
+    console.error(error);
+  }
 };
 
 onMounted(() => {

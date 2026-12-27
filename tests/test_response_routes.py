@@ -1,4 +1,4 @@
-"""The plugin's web routes, on core's own API: it checks the caller of each of them.
+"""The plugin's web routes, on core's own API: it checks the caller of each of them. And what the page does with the answers.
 
 Run from the caldera root, e.g. ``python -m pytest plugins/response/tests``.
 """
@@ -20,6 +20,7 @@ from app.utility.base_world import BaseWorld
 from plugins.response.app.c_processtree import ProcessTree
 from plugins.response.app.response_svc import ResponseService
 from plugins.response.tests.core import build_core
+from plugins.response.tests.pages import needs_node, on_page
 
 API_KEYS = dict(red='ADMIN123', blue='BLUEADMIN123')  # as set in conf/default.yml
 UPDATE = '/api/v2/plugins/response/update'
@@ -169,3 +170,37 @@ async def test_process_trees_are_those_that_the_team_may_see(responder_client, t
     for access in BaseWorld.Access:
         resp = await _call(responder_client, 'GET', '%s?host=%s' % (PROCESSTREES, access.name), headers=dict(KEY=API_KEYS[team]))
         assert [list(tree['guid_to_processnode_map']) for tree in await resp.json()] == ([['guid-%s' % access.name]] if access in may_see else [])
+
+
+@needs_node
+@pytest.mark.parametrize('team', sorted(API_KEYS))
+async def test_the_page_shows_what_the_server_has_and_saves_the_choice(responder_client, team):
+    async def ask(path):
+        return await (await _call(responder_client, 'GET', path, headers=dict(KEY=API_KEYS[team]))).json()
+    lists, abilities = await ask(ADVERSARIES), await ask(ABILITIES)
+    other = next(adversary['adversary_id'] for adversary in lists['adversaries'] if adversary['adversary_id'] != lists['auto_response'])
+    before, after, shown = await on_page(responder_client, API_KEYS[team], """
+    const values = () => [page.adversaries.value, page.selectedAdversaryId.value, page.abilities.value];
+    await open();
+    const before = values();
+    page.selectedAdversaryId.value = "%s";
+    await page.saveAutoResponse();
+    await open();
+    return [before, values(), known.shown];""" % other)
+    assert before == [lists['adversaries'], lists['auto_response'], abilities]
+    assert after == [lists['adversaries'], other, abilities] and (await ask(ADVERSARIES))['auto_response'] == other
+    assert shown == [['Saved Response!', 'is-success']]
+
+
+@needs_node
+async def test_the_page_says_that_a_request_failed(responder_client):
+    """Finds the functions that ask the server itself."""
+    shown = await on_page(responder_client, 'wrong', """const messages = {};
+    for (const name of functions) {
+      known.asked.length = known.shown.length = 0;
+      await page[name]();
+      if (known.asked.length) messages[name] = [...known.shown];
+    }
+    return messages;""")
+    assert len(shown) >= 3
+    assert {name: messages for name, messages in shown.items() if [kind for _, kind in messages] != ['is-danger']} == {}
