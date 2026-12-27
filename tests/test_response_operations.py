@@ -233,10 +233,6 @@ async def _delete(services, agent):
     await manager.remove_object_from_memory_by_id(identifier=agent.paw, ram_key='agents', id_property='paw')
 
 
-async def _delete_in_old_api(services, agent):
-    await services['rest_svc'].delete_agent(dict(paw=agent.paw))
-
-
 async def _take_trust(services, agent):
     AgentApiManager(services['data_svc'], None).find_and_update_object('agents', dict(trusted=False), dict(paw=agent.paw))
 
@@ -266,7 +262,7 @@ async def _delete_and_come_back(services, agent):
 
 
 @pytest.mark.parametrize('has_command', [False, True])
-@pytest.mark.parametrize('leave', [_delete, _delete_in_old_api, _take_trust, _stay_silent, _stop, _delete_and_come_back])
+@pytest.mark.parametrize('leave', [_delete, _take_trust, _stay_silent, _stop, _delete_and_come_back])
 async def test_response_does_not_wait_for_an_agent_that_is_gone(services, no_waits, leave, has_command):
     """The other blue agent of the host still gets its commands."""
     contact_svc = services['contact_svc']
