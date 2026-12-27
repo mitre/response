@@ -8,7 +8,7 @@ import yaml
 from aiohttp import web
 from copy import deepcopy
 
-from app.api.v2.responses import JsonHttpBadRequest, JsonHttpNotFound
+from app.api.v2.responses import JsonHttpBadRequest, JsonHttpForbidden, JsonHttpNotFound
 from app.objects.secondclass.c_fact import Fact
 from app.objects.c_adversary import DEFAULT_OBJECTIVE_ID
 from app.objects.c_operation import Operation
@@ -78,11 +78,14 @@ class ResponseService(BaseService):
         self.ops = dict()
 
     async def update_responder(self, request):
+        access = await self._get_access(request)
+        if self.Access.BLUE not in access['access']:  # the agents that respond are those of the blue team
+            raise JsonHttpForbidden('Only the blue team can choose the adversary of the automatic response')
         try:
             adversary_id = (await request.json())['adversary_id']
         except (ValueError, LookupError, TypeError):
             raise JsonHttpBadRequest('The request needs `adversary_id`')
-        if not await self.data_svc.locate('adversaries', match=dict(adversary_id=adversary_id)):
+        if not await self.data_svc.locate('adversaries', match=dict(adversary_id=adversary_id, **access)):
             raise JsonHttpNotFound('Adversary does not exist')
         self.set_config(name='response', prop='adversary', value=adversary_id)
         await self.apply_adversary_config()
@@ -90,14 +93,15 @@ class ResponseService(BaseService):
         return web.json_response('complete')
 
     async def response_adversaries(self, request):
-        adversaries = [a for a in await self.data_svc.locate('adversaries') if await a.which_plugin() == 'response']
+        access = await self._get_access(request)
+        adversaries = [a for a in await self.data_svc.locate('adversaries', match=access) if await a.which_plugin() == 'response']
         await self.apply_adversary_config()
         adversaries = [dict(adversary_id=adv.adversary_id, name=adv.name) for adv in adversaries]
-        res = dict(adversaries=adversaries, auto_response=self.adversary.adversary_id if self.adversary else None)
+        res = dict(adversaries=adversaries, auto_response=self.adversary.adversary_id if self.adversary and self.adversary.match(access) else None)
         return web.json_response(res)
 
     async def response_abilities(self, request):
-        abilities = [a for a in await self.data_svc.locate('abilities') if await a.which_plugin() == 'response']
+        abilities = [a for a in await self.data_svc.locate('abilities', match=await self._get_access(request)) if await a.which_plugin() == 'response']
         await self.apply_adversary_config()
         res = []
         for ability in abilities:
@@ -106,10 +110,13 @@ class ResponseService(BaseService):
 
     async def response_processtrees(self, request):
         """List the process trees that the caller's access matches, with `?host=` only those of this computer."""
-        match = dict(access=tuple(await self.auth_svc.get_permissions(request)))
+        match = await self._get_access(request)
         if 'host' in request.query:
             match['host'] = request.query['host']
         return web.json_response([tree.display for tree in await self.data_svc.locate('processtrees', match=match)])
+
+    async def _get_access(self, request):
+        return dict(access=tuple(await self.auth_svc.get_permissions(request)))
 
     @staticmethod
     async def register_handler(event_svc):

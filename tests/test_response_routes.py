@@ -63,6 +63,13 @@ def _data_files(kind):
     return glob.glob(os.path.join('plugins', 'response', 'data', kind, '**', '*.yml'), recursive=True)
 
 
+async def _store(object_class, id_field, object_id, access, **fields):
+    """Store an object that belongs to this access."""
+    stored = object_class(**{id_field: object_id, 'name': object_id}, **fields)
+    stored.access = access
+    await BaseService.get_service('data_svc').store(stored)
+
+
 async def _call(client, method, path, headers):
     kwargs = dict(headers=headers, allow_redirects=False)
     if method == 'POST':
@@ -82,8 +89,37 @@ def test_service_holds_the_auth_service(isolated_registry):
 @pytest.mark.parametrize('team', sorted(API_KEYS))
 @pytest.mark.parametrize('method,path', ROUTES)
 async def test_route_serves_a_caller_with_an_api_key(responder_client, method, path, team):
+    """Only a change needs the blue team."""
     resp = await _call(responder_client, method, path, headers=dict(KEY=API_KEYS[team]))
+    assert resp.status == (200 if method == 'GET' or team == 'blue' else 403)
+
+
+async def test_only_the_blue_team_changes_something(responder_client):
+    """Every route of the plugin that changes something: the red team is refused, also with an adversary that it may see."""
+    await _store(Adversary, 'adversary_id', 'for both', BaseWorld.Access.APP)
+    routes = [route for route in _find_routes() if route[0] != 'GET']
+    assert routes
+    chosen = BaseWorld.get_config(prop='adversary', name='response')
+    for adversary_id in ('for both', chosen, 'unknown'):
+        before = copy.deepcopy(BaseWorld._app_configuration)
+        for method, path in routes:
+            resp = await responder_client.request(method, path, json=dict(adversary_id=adversary_id), headers=dict(KEY=API_KEYS['red']))
+            assert resp.status == 403
+            assert BaseWorld._app_configuration == before
+    ResponseService._save_configurations.assert_not_called()
+
+    resp = await responder_client.post(UPDATE, json=dict(adversary_id='for both'), headers=dict(KEY=API_KEYS['blue']))
     assert resp.status == 200
+    assert BaseWorld.get_config(prop='adversary', name='response') == 'for both'
+
+
+async def test_an_adversary_of_the_other_team_cannot_be_chosen(responder_client):
+    await _store(Adversary, 'adversary_id', 'of red', BaseWorld.Access.RED)
+    before = copy.deepcopy(BaseWorld._app_configuration)
+    resp = await responder_client.post(UPDATE, json=dict(adversary_id='of red'), headers=dict(KEY=API_KEYS['blue']))
+    assert resp.status == 404
+    assert BaseWorld._app_configuration == before
+    ResponseService._save_configurations.assert_not_called()
 
 
 @pytest.mark.parametrize('method,path', ROUTES)
@@ -109,17 +145,31 @@ async def test_each_shipped_adversary_can_be_chosen(responder_client):
 
 
 @pytest.mark.parametrize('team', sorted(API_KEYS))
-async def test_the_lists_hold_what_the_plugin_ships(responder_client, team):
-    """All of it, as in its data files, and nothing of another plugin."""
-    data_svc = BaseService.get_service('data_svc')
-    await data_svc.store(Adversary(adversary_id='other', name='of another plugin', plugin='other'))
-    await data_svc.store(Ability(ability_id='other', name='of another plugin', plugin='other'))
+async def test_the_lists_hold_what_the_team_may_see(responder_client, team):
+    """The blue team gets all that the plugin ships, as in its data files. Each team gets its own and what is for both teams, and
+    nothing of another plugin."""
+    for access in BaseWorld.Access:
+        await _store(Adversary, 'adversary_id', access.name, access, plugin='response')
+        await _store(Ability, 'ability_id', access.name, access, plugin='response')
+    await _store(Adversary, 'adversary_id', 'other', BaseWorld.Access.APP, plugin='other')
+    await _store(Ability, 'ability_id', 'other', BaseWorld.Access.APP, plugin='other')
+    added = [(access.name, access.name) for access in (BaseWorld.Access.APP, BaseWorld.Access[team.upper()])]
     for kind, path, key in (('adversaries', ADVERSARIES, 'adversary_id'), ('abilities', ABILITIES, 'ability_id')):
         shipped = [entry for file in _data_files(kind) for part in BaseWorld.strip_yml(file) for entry in (part if isinstance(part, list) else [part])]
+        assert len(shipped) >= 4
+        expected = added + ([(each['id'], each['name']) for each in shipped] if team == 'blue' else [])
         shown = await (await _call(responder_client, 'GET', path, headers=dict(KEY=API_KEYS[team]))).json()
         shown = shown[kind] if kind in shown else shown
-        assert len(shipped) >= 4
-        assert sorted((each[key], each['name']) for each in shown) == sorted((each['id'], each['name']) for each in shipped)
+        assert sorted((each[key], each['name']) for each in shown) == sorted(expected)
+
+
+@pytest.mark.parametrize('access, teams', [('APP', ['blue', 'red']), ('BLUE', ['blue'])])
+async def test_the_chosen_adversary_is_named_to_who_may_see_it(responder_client, access, teams):
+    await _store(Adversary, 'adversary_id', 'chosen', BaseWorld.Access[access])
+    BaseWorld.set_config(name='response', prop='adversary', value='chosen')
+    for team in sorted(API_KEYS):
+        shown = await (await _call(responder_client, 'GET', ADVERSARIES, headers=dict(KEY=API_KEYS[team]))).json()
+        assert shown['auto_response'] == ('chosen' if team in teams else None)
 
 
 @pytest.mark.parametrize('value', ['unknown', '', None, 7, [], {}])
@@ -173,13 +223,12 @@ async def test_process_trees_are_those_that_the_team_may_see(responder_client, t
 
 
 @needs_node
-@pytest.mark.parametrize('team', sorted(API_KEYS))
-async def test_the_page_shows_what_the_server_has_and_saves_the_choice(responder_client, team):
+async def test_the_page_shows_what_the_server_has_and_saves_the_choice(responder_client):
     async def ask(path):
-        return await (await _call(responder_client, 'GET', path, headers=dict(KEY=API_KEYS[team]))).json()
+        return await (await _call(responder_client, 'GET', path, headers=dict(KEY=API_KEYS['blue']))).json()
     lists, abilities = await ask(ADVERSARIES), await ask(ABILITIES)
     other = next(adversary['adversary_id'] for adversary in lists['adversaries'] if adversary['adversary_id'] != lists['auto_response'])
-    before, after, shown = await on_page(responder_client, API_KEYS[team], """
+    before, after, shown = await on_page(responder_client, API_KEYS['blue'], """
     const values = () => [page.adversaries.value, page.selectedAdversaryId.value, page.abilities.value];
     await open();
     const before = values();
@@ -190,6 +239,18 @@ async def test_the_page_shows_what_the_server_has_and_saves_the_choice(responder
     assert before == [lists['adversaries'], lists['auto_response'], abilities]
     assert after == [lists['adversaries'], other, abilities] and (await ask(ADVERSARIES))['auto_response'] == other
     assert shown == [['Saved Response!', 'is-success']]
+
+
+@needs_node
+async def test_the_page_of_the_red_team_is_empty_and_saves_nothing(responder_client):
+    before = copy.deepcopy(BaseWorld._app_configuration)
+    lists, abilities, shown = await on_page(responder_client, API_KEYS['red'], """
+    await open();
+    const lists = [page.adversaries.value, page.selectedAdversaryId.value];
+    await page.saveAutoResponse();
+    return [lists, page.abilities.value, known.shown];""")
+    assert (lists, abilities, shown) == ([[], None], [], [['Error saving response', 'is-danger']])
+    assert BaseWorld._app_configuration == before
 
 
 @needs_node
