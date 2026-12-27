@@ -34,7 +34,6 @@ from app.utility.base_world import BaseWorld
 from plugins.response import hook
 from plugins.response.app.c_processtree import ProcessTree
 from plugins.response.app.response_svc import ResponseService
-from server import init_swagger_documentation
 
 CALDERA_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 API_KEYS = dict(red='ADMIN123', blue='BLUEADMIN123')  # as set in conf/default.yml
@@ -77,7 +76,6 @@ async def responder_client(monkeypatch, isolated_registry):
     await auth_svc.apply(app_svc.application, auth_svc.get_config('users'))
     await auth_svc.set_login_handlers(services)
     app_svc.register_subapp('/api/v2', make_app(services))
-    init_swagger_documentation(app_svc.application)
 
     await app_svc.run_plugin_hook(hook.enable, plugin)
     await app_svc.plugin_routes.swap('response', plugin)

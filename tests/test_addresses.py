@@ -2,7 +2,8 @@
 
 The test finds the addresses in the files of the plugin and looks for each among the routes of core, with the plugin turned on. The web page,
 which core sends for each address that it does not know, does not count. A value that the page fills in can be anything. The test does not see
-an address that is put together from pieces, nor a client of the page that has another name than `api` or `$api`."""
+an address that is put together from pieces, nor a client of the page that has another name than `api` or `$api`.
+Nor does it know /api/docs, which only `server.py` adds."""
 import re
 from pathlib import Path
 
@@ -26,7 +27,6 @@ from app.service.rest_svc import RestService
 from app.utility.base_service import BaseService
 from app.utility.base_world import BaseWorld
 from plugins.response import hook
-from server import init_swagger_documentation
 
 CALDERA = Path(app.__path__[0]).parent
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -38,7 +38,7 @@ ADDRESS = re.compile(r"""(?:%s)?(?<!\.)(/(?:api|file|plugins?)/[^\s'"`<>|;,()\\]
 ADDRESS_IN_A_PAGE = re.compile(r"""(?:%s|["'`])(/[a-zA-Z][^\s"'`]*)["'`]""" % SAYS_HOW)
 # How a page sends a request. Without the whole address in the same place the test cannot read it
 CLIENT = re.compile(r"""\bapi\s*(?:\?\.|\[|\(|\.(?!\s*\w+\(\s*(["'`])/[^"'`\n]*\1\s*[,)]))|\b(?:apiV2|axios|EventSource|fetch|restRequest|WebSocket|XMLHttpRequest)\s*[.(]""")
-OLD = re.compile(r'/plugin/|/api/(?!v2/|docs\b)|/file/download_exfil\b')  # what has moved to /api/v2, whether something still answers there or not
+OLD = re.compile(r'/plugin/|/api/(?!v2/)|/file/download_exfil\b')  # what has moved to /api/v2, whether something still answers there or not
 WAYS = 'GET', 'POST', 'PUT', 'PATCH', 'DELETE'
 
 
@@ -81,7 +81,6 @@ async def has_address(monkeypatch):
     services = app_svc.get_services()
     await RestApi(services).enable()
     app_svc.register_subapp('/api/v2', make_app(services))
-    init_swagger_documentation(site)
     await app_svc.run_plugin_hook(hook.enable, plugin)
     await app_svc.plugin_routes.swap(NAME, plugin)
 
@@ -139,7 +138,7 @@ async def test_a_wrong_address_is_found(has_address, file, text):
         "$api.get('/api/v2/abilities')", '$api\n  .patch(\n  `/api/v2/abilities/${encodeURIComponent(a.b)}?c=${d}`, e)', 'const $api = inject("$api");', 'run(this.$api);',
         "import a from '@/../../b/static/js/a.js'", "$api.get('/api/v2/plugins/%s')" % NAME),
     'code.py': ("open('plugins/a/conf/b.yml')",),
-    'README.md': ('Open http://localhost:8888/plugins/%s. The API is at http://localhost:8888/api/docs.' % NAME, 'cd ../plugins/a'),
+    'README.md': ('Open http://localhost:8888/plugins/%s.' % NAME, 'cd ../plugins/a'),
 }.items() for text in texts])
 async def test_a_right_address_is_not_told(has_address, file, text):
     assert await _find_wrong({file: text}, has_address) == []
