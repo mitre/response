@@ -14,13 +14,16 @@ from plugins.response.tests.core import CALDERA, PLUGIN, build_core
 NAME = PLUGIN.name
 PAGES = '.vue', '.js', '.html'
 FILLED_IN = re.compile(r'\$\{(?:[^{}]|\{[^{}]*\})*\}|%s')  # a value in an address: `/a/${b}` or '/a/%s'
-SAYS_HOW = r"""(?:\bapi\s*\.\s*(\w+)\(\s*|\badd_route\(\s*['"](\w+)['"],\s*)['"`]"""  # $api.get('/a') or add_route('GET', '/a')
-ADDRESS = re.compile(r"""(?:%s)?(?<!\.)(/(?:api|file|plugins?)/[^\s'"`<>|;,()\\]*)""" % SAYS_HOW)
-ADDRESS_IN_A_PAGE = re.compile(r"""(?:%s|["'`])(/[a-zA-Z][^\s"'`]*)["'`]""" % SAYS_HOW)
+WAYS = 'GET', 'POST', 'PUT', 'PATCH', 'DELETE'
+# $api.get('/a'), add_route('GET', '/a') or in a text GET /a and -X GET http://localhost:8888/a
+SAYS_HOW = r"""(?:\bapi\s*\.\s*(\w+)\(\s*|\badd_route\(\s*['"](\w+)['"],\s*)['"`]|\b(%s)\b[\s'"`]+(?:https?://)?[^\s'"`/]*""" % '|'.join(WAYS)
+REST = r"""[^\s'"`<>|;,()\\]*"""
+ADDRESS = re.compile(r"""(?:%s)?((?<!\.)/(?:api|file|plugins?)/%s|(?:(?<![\w./$}-])(?:api|plugin)|(?<=['"`])file)/%s)""" % (SAYS_HOW, REST, REST))  # some lack the first slash
+ADDRESS_AT_THE_SERVER = re.compile(r'//(?:localhost|127\.0\.0\.1)(?::\d+)?(/[a-zA-Z]%s)' % REST)
+ADDRESS_IN_A_PAGE = re.compile(r"""(?:%s|["'`]|\burl\(\s*)(/[a-zA-Z][^\s"'`)]*)["'`)]""" % SAYS_HOW)
 # How a page sends a request. Without the whole address in the same place the test cannot read it
 CLIENT = re.compile(r"""\bapi\s*(?:\?\.|\[|\(|\.(?!\s*\w+\(\s*(["'`])/[^"'`\n]*\1\s*[,)]))|\b(?:apiV2|axios|EventSource|fetch|restRequest|WebSocket|XMLHttpRequest)\s*[.(]""")
 OLD = re.compile(r'/plugin/|/api/(?!v2/)|/file/download_exfil\b')  # what has moved to /api/v2, whether something still answers there or not
-WAYS = 'GET', 'POST', 'PUT', 'PATCH', 'DELETE'
 
 
 def _read_files():
@@ -39,9 +42,10 @@ def _find_addresses(files):
     found, unread = set(), []
     for file, text in files.items():
         text, is_page = FILLED_IN.sub('x', text), file.endswith(PAGES)
-        for pattern in (ADDRESS, ADDRESS_IN_A_PAGE) if is_page else (ADDRESS,):
-            for call, route, address in pattern.findall(text):
-                found.add((file, (call or route).upper(), re.split(r'[?#]', address)[0].rstrip('.:')))
+        for pattern in (ADDRESS, ADDRESS_AT_THE_SERVER, *([ADDRESS_IN_A_PAGE] if is_page else [])):
+            for use in pattern.finditer(text):
+                *ways, address = use.groups()
+                found.add((file, ''.join(filter(None, ways)).upper(), '/' + re.split(r'[?#]', address)[0].rstrip('.:').removeprefix('/')))
         if is_page:
             unread += [(file, text[use.start():].split('\n')[0]) for use in CLIENT.finditer(text)]
     return found, unread
@@ -94,11 +98,14 @@ async def test_every_route_of_the_plugin_is_in_its_place(app_svc):
         "$api.get('/api/v2/plugins/%s/unknown')" % NAME, "$api.get('/api/v2/plugins/unknown/a')", '$api.get("/api/v2/unknown")', "$api.delete('/api/v2/health')",
         "$api.get('/%s/a.js')" % NAME, 'img(src="/%s/a.png")' % NAME, "$api.get(address)", "$api.get('/api/v2/' + name)", '$api\n  .get(address)',
         "$api['get']('/api/v2/health')", "$api({ url: '/api/v2/health' })", "$api?.get('/api/v2/health')", "fetch(address)", "axios.get('/api/v2/health')",
-        "new WebSocket(address)", "restRequest('POST', {}, done)"),
-    'code.py': ("add_route('GET', '/plugin/a/b', c)", "add_route('GET', '/api/v2/plugins/unknown/b', c)"),
+        "new WebSocket(address)", "restRequest('POST', {}, done)", "$api.get('api/rest')", "a(href='plugin/a/b')", 'background: url(/%s/a.png);' % NAME,
+        'a(href="http://localhost:8888/%s/a.png")' % NAME),
+    'code.py': ("add_route('GET', '/plugin/a/b', c)", "add_route('GET', '/api/v2/plugins/unknown/b', c)", "address = 'plugin/a/b'"),
     'code.go': ('fmt.Sprintf("%s/file/unknown", server)',),
     'data.yml': ('curl -d @a $server/api/rest', '$url="#{app.contact.http}/file/unknown";'),
-    'README.md': ('Send it to `POST /plugin/a/b`.', 'curl http://localhost:8888/api/rest', 'See http://localhost:8888/plugins/unknown.'),
+    'README.md': (
+        'Send it to `POST /plugin/a/b`.', 'curl http://localhost:8888/api/rest', 'See http://localhost:8888/plugins/unknown.', 'Open `plugin/a/b`.', 'Send it to api/rest.',
+        'Send it to `GET /api/v2/plugins/response/update`.', 'curl -X GET http://localhost:8888/api/v2/plugins/response/update', 'See http://localhost:8888/unknown/a.'),
 }.items() for text in texts])
 async def test_a_wrong_address_is_found(has_address, file, text):
     assert len(await _find_wrong({file: text}, has_address)) >= 1
@@ -107,9 +114,11 @@ async def test_a_wrong_address_is_found(has_address, file, text):
 @pytest.mark.parametrize('file, text', [(file, text) for file, texts in {
     'page.vue': (
         "$api.get('/api/v2/abilities')", '$api\n  .patch(\n  `/api/v2/abilities/${encodeURIComponent(a.b)}?c=${d}`, e)', 'const $api = inject("$api");', 'run(this.$api);',
-        "import a from '@/../../b/static/js/a.js'", "$api.get('/api/v2/plugins/%s')" % NAME),
+        "import a from '@/../../b/static/js/a.js'", "$api.get('/api/v2/plugins/%s')" % NAME, 'background: url(./a.png);'),
     'code.py': ("open('plugins/a/conf/b.yml')",),
-    'README.md': ('Open http://localhost:8888/plugins/%s.' % NAME, 'cd ../plugins/a'),
+    'README.md': (
+        'Send it to `POST /api/v2/plugins/response/update`.', 'curl -X POST http://localhost:8888/api/v2/plugins/response/update -d @a',
+        'Open http://localhost:8888/plugins/%s.' % NAME, 'cd ../plugins/a'),
 }.items() for text in texts])
 async def test_a_right_address_is_not_told(has_address, file, text):
     assert await _find_wrong({file: text}, has_address) == []
