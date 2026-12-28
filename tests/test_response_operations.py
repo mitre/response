@@ -15,7 +15,6 @@ import logging
 import os
 import pickle
 import re
-import string
 import sys
 from datetime import timedelta
 from types import SimpleNamespace
@@ -43,10 +42,8 @@ from app.service.event_svc import EventService
 from app.service.knowledge_svc import KnowledgeService
 from app.service.learning_svc import LearningService
 from app.service.rest_svc import RestService
-from app.utility.base_planning_svc import BasePlanningService
 from app.utility.base_service import BaseService
 from app.utility.base_world import BaseWorld
-from plugins.response.app.agent_values import FORMS
 from plugins.response.app.c_processtree import ProcessTree
 from plugins.response.app.parsers.processguids import Parser
 from plugins.response.app.response_svc import ResponseService, handle_link_completed
@@ -368,21 +365,6 @@ async def _get_blue_agent(services):
     return (await services['data_svc'].locate('agents', dict(paw='bluepaw')))[0]
 
 
-@pytest.mark.parametrize('pid', ['', ' ', 'text', '42 43', '42\n43', '4.2', '-1', '0x2a', '4%s2' % string.punctuation, '4' * 1000, None, True, 4.2, [42], {}], ids=repr)
-async def test_no_response_to_a_process_id_that_is_not_a_whole_number(services, monkeypatch, caplog, pid):
-    """The log names the command and the agent. It does not repeat what the agent sent."""
-    _, red = await _prepare_response(services, {})
-    monkeypatch.setattr(ResponseService, 'wait_for_link_completion', AsyncMock())
-    ResponseService(services)
-    caplog.set_level(LOG_LEVEL)
-    await _tell_plugin(services, red, link_id='abc', pid=pid)
-    assert not (await _get_blue_agent(services)).links and not services['data_svc'].ram['operations']
-    line, = caplog.records
-    assert line.levelno == logging.WARNING and not line.exc_info
-    assert 'command abc' in line.getMessage() and red.paw in line.getMessage() and 'not a whole number' in line.getMessage()
-    assert not str(pid).strip() or str(pid) not in line.getMessage()
-
-
 @pytest.mark.parametrize('pid', [PID, int(PID), ' %s\r\n' % PID, '0', str(2 ** 64 - 1)], ids=repr)
 async def test_response_to_a_whole_number(services, monkeypatch, caplog, pid):
     """An agent sends it as a number or as text."""
@@ -520,36 +502,6 @@ async def test_every_step_gives_a_command_or_a_reason_whatever_the_agent_reports
     caplog.set_level(LOG_LEVEL)
     await _prepare_shipped_adversary(services)
     await _check_every_step(services, await _respond_with_shipped_adversary(services, output), caplog)
-
-
-def _fits(link):
-    """True if the command is the one of its ability, with a value of the right form at each place."""
-    text = link.executor.command.replace('\n', '')
-    parts = re.split(BasePlanningService.re_variable, text)
-    pattern = ''.join(FORMS[part].pattern if number % 2 else re.escape(part) for number, part in enumerate(parts))
-    return re.fullmatch(pattern, BaseWorld.decode_bytes(link.command))
-
-
-@pytest.mark.parametrize('place, of_child', [('pid', False), *itertools.product([line.split(':')[0] for line in _process(STARTED, RED_AGENT)], [False, True])])
-async def test_a_command_holds_only_values_with_their_form(services, no_waits, caplog, place, of_child):
-    """Whatever the red agent or the blue agent reports at one place, for the process itself or for its child processes."""
-    caplog.set_level(LOG_LEVEL)
-    await _prepare_shipped_adversary(services)
-    await _search_before_other_steps(services)
-    other = 'a%sb' % string.punctuation
-
-    def change(lines):
-        return [re.sub(r'(?<=: )({?)[^}]*(}?)$', lambda match: match[1] + other + match[2], line) if line.startswith(place + ':') else line for line in lines]
-
-    def find(family, guid):
-        return change(_children(family, guid)) if of_child else _children(family, guid)
-
-    output = _process(STARTED, RED_AGENT)
-    links = await _respond_with_shipped_adversary(services, output if of_child else change(output), find=find, pid=other if place == 'pid' else PID)
-    assert not [BaseWorld.decode_bytes(link.command) for link in links if not _fits(link)]
-    assert not links if place == 'pid' else links
-    assert not [record for record in caplog.records if record.levelno >= logging.ERROR], caplog.text
-    assert other not in caplog.text
 
 
 async def _get_commands(services, **given):

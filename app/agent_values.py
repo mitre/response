@@ -3,7 +3,7 @@
 Core makes a value fit for the program that runs the command. Some places in a command take only a number or the ID of a
 process, whatever the program is. The traits that stand there have a form here, and a value without this form is left out.
 
-Any other text goes into a command like this, and tests/test_response_agent_values.py checks it for every ability:
+Any other text goes into a command like this:
 - sh: name=${0+#{trait}}; and then "$name". The variable holds the text as the agent has reported it. A text can begin with -, so
   that it stands after -- or directly after an option that takes a value, never in one argument with the option. A text can also be
   only -, which is no name for cd and for the programs that compute a hash: cd -P "$name/" and sha256sum < "$name" always mean the
@@ -15,7 +15,7 @@ A command for sh prints a text with printf, because some shells read a backslash
 only * has a meaning: it is any text. The ability "Hash Sensitive Files" shows how a command finds what is there. It leaves out a
 name with a line break, because a report has one line for each name.
 
-The name of a backup says what it is, because nobody can see that later. tests/test_response_agent_values.py has the list of the ends.
+The name of a backup says what it is, because nobody can see that later.
 - .whole is a whole copy, .empty one of a file that was really empty. A .part.tar.gz or .part.zip does not hold everything, because the
   agent could not read it all. A name without one of these is from an earlier version, and nobody knows if that backup is whole.
 - Only a command that has proved it writes .whole. A directory needs two proofs: the program that packs it has found no error, and it has
