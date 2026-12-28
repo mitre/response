@@ -18,6 +18,12 @@ class Parser(BaseParser):
 
     @only_with_form
     def parse(self, blob):
+        """Return the facts of one event. A list of events gives none, because each event gets a step of its own later.
+
+        :param blob: JSON of the event
+        :return: list of relationships; one with a value that does not have the form of its trait is left out
+        :raises ValueError: if the output is no JSON
+        """
         relationships = []
         loaded = json.loads(blob)
 

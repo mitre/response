@@ -5,9 +5,15 @@ from plugins.response.app.agent_values import only_with_form
 
 
 class Parser(BaseParser):
+    """Reads a list of ports and the processes that use them."""
 
     @only_with_form
     def parse(self, blob):
+        """Return a relationship from the process to the port for each entry and each mapper. If the command used a fact of a trait, that value is taken.
+
+        :param blob: JSON list of objects with pid and port
+        :return: list of relationships; one with a value that does not have the form of its trait is left out
+        """
         relationships = []
         for match in self.load_json(blob):
             for mp in self.mappers:

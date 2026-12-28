@@ -46,6 +46,13 @@ async def handle_link_completed(socket, path, services):
 
 
 async def respond_to_link(data, services):
+    """React to a finished command of a red agent: let the blue agents on its computer look into the process that it reported.
+
+    Results of an Elasticsearch command are stored first, whoever ran it. A process ID that is not a whole number is logged and left.
+
+    :param data: the event of core, with `link_id`, `pid`, `access` and the shown `agent`
+    :param services: all services by name
+    """
     paw = data['agent']['paw']
     data_svc = services.get('data_svc')
 
@@ -63,8 +70,13 @@ async def respond_to_link(data, services):
 
 
 class ResponseService(BaseService):
+    """Runs the abilities of a blue adversary when a red agent has run a command, and collects what they find in an operation of the blue team.
+
+    The hook of the plugin creates it. It also answers the API requests of the Response page.
+    """
 
     def __init__(self, services):
+        """Take the authentication, data and rest service from services, a mapping of name to service. Registers itself as response_svc."""
         self.log = self.add_service('response_svc', self)
         self.auth_svc = services.get('auth_svc')
         self.data_svc = services.get('data_svc')
@@ -78,6 +90,14 @@ class ResponseService(BaseService):
         self.ops = dict()
 
     async def update_responder(self, request):
+        """Answer a request that chooses the adversary of the automatic response. The choice goes into the settings file of this plugin.
+
+        :param request: request with `adversary_id` in its JSON body
+        :return: JSON response with the text `complete`
+        :raises JsonHttpForbidden: the caller is not of the blue team
+        :raises JsonHttpBadRequest: the body has no `adversary_id`
+        :raises JsonHttpNotFound: there is no such adversary that the caller may access
+        """
         access = await self._get_access(request)
         if self.Access.BLUE not in access['access']:  # the agents that respond are those of the blue team
             raise JsonHttpForbidden('Only the blue team can choose the adversary of the automatic response')
@@ -93,6 +113,11 @@ class ResponseService(BaseService):
         return web.json_response('complete')
 
     async def response_adversaries(self, request):
+        """Answer a request for the adversaries of this plugin that the caller may access.
+
+        :param request: request of a signed-in user or with an API key
+        :return: JSON response with `adversaries`, each with its ID and name, and `auto_response`, the ID of the chosen one or null
+        """
         access = await self._get_access(request)
         adversaries = [a for a in await self.data_svc.locate('adversaries', match=access) if await a.which_plugin() == 'response']
         await self.apply_adversary_config()
@@ -101,6 +126,10 @@ class ResponseService(BaseService):
         return web.json_response(res)
 
     async def response_abilities(self, request):
+        """Answer a request for the abilities of this plugin that the caller may access, with a JSON list of their IDs and names.
+
+        :param request: request of a signed-in user or with an API key
+        """
         abilities = [a for a in await self.data_svc.locate('abilities', match=await self._get_access(request)) if await a.which_plugin() == 'response']
         await self.apply_adversary_config()
         res = []
@@ -116,6 +145,7 @@ class ResponseService(BaseService):
         return web.json_response([tree.display for tree in await self.data_svc.locate('processtrees', match=match)])
 
     async def _get_access(self, request):
+        """Return the access of the caller of a request as a search criterion for data_svc.locate()."""
         return dict(access=tuple(await self.auth_svc.get_permissions(request)))
 
     @staticmethod
@@ -123,6 +153,14 @@ class ResponseService(BaseService):
         await event_svc.observe_event(handle_link_completed, exchange='link', queue='completed')
 
     async def respond_to_pid(self, pid, red_agent, op_type):
+        """Run the abilities of the response for one process, on each blue agent that is on the computer of the red agent.
+
+        The operation for op_type is created if there is none or if it has ended. Nothing happens if no blue agent is there.
+
+        :param pid: process ID that the red agent reported for its command, as text
+        :param red_agent: Agent that ran the command
+        :param op_type: `visible` or `hidden`, as the operation of the red agent was; the two kinds go into operations of their own
+        """
         available_agents = await self.get_available_agents(red_agent)
         if not available_agents:
             return
@@ -204,14 +242,25 @@ class ResponseService(BaseService):
 
     @staticmethod
     def _is_open(link):
+        """True if no agent has got the command of the link yet, and it waits for one or for an approval."""
         return not link.collect and link.status in (link.states['EXECUTE'], link.states['PAUSE'])
 
     def _is_outdated_restore(self, link, abilities):
+        """True if a waiting command puts a backup back and is not one that its ability has now. A clean-up command does not count.
+
+        :param link: Link with the command
+        :param abilities: abilities of this plugin by ID, as its files have them now
+        """
         ability = abilities.get(link.ability.ability_id)
         return bool(ability) and not link.cleanup and self._is_open(link) and puts_back(link.executor.command) and \
             link.executor.command not in [executor.command for executor in ability.executors]
 
     def _renew_clean_up_of_hosts(self, link, abilities):
+        """Give a link of the ability for the hosts file the clean-up of the present version; other links stay as they are.
+
+        :param link: Link of a saved operation; if it is a waiting clean-up command itself, its command is replaced too
+        :param abilities: abilities of this plugin by ID, as its files have them now
+        """
         if link.ability.ability_id != HOSTS_ABILITY:
             return
         for executor in abilities[HOSTS_ABILITY].executors:
@@ -233,6 +282,10 @@ class ResponseService(BaseService):
         return available_agents
 
     async def refresh_blue_agents_abilities(self):
+        """Read again which blue agents there are, and which steps the chosen adversary has. There are none if that adversary does not exist.
+
+        A step is an ability ID, each once, or a step object for all of them if the profile has steps with their own values.
+        """
         self.agents = await self.data_svc.locate('agents', match=dict(access=self.Access.BLUE))
         await self.apply_adversary_config()
         self.abilities = []
@@ -246,6 +299,14 @@ class ResponseService(BaseService):
                 self.abilities.append(a)
 
     async def run_abilities_on_agent(self, blue_agent, red_agent_pid, original_pid, op_type):
+        """Run each step of the response on one blue agent, one after the other. Later steps can use what earlier ones have found.
+
+        :param blue_agent: Agent that runs the steps
+        :param red_agent_pid: process ID of the red agent, as text
+        :param original_pid: process ID of the command that the red agent has run, as text
+        :param op_type: `visible` or `hidden`, the operation that gets the commands
+        :return: list of facts, with the two that the response starts with, and list of links
+        """
         facts = [Fact(trait='host.process.id', value=original_pid),
                  Fact(trait=TIME_RANGE_TRAIT, value=self.search_time_range)]
         links = []
@@ -299,6 +360,7 @@ class ResponseService(BaseService):
         return links
 
     def _log_no_command(self, agent, ability_id, reason):
+        """Write in the log why agent gets no command for the ability with the ID ability_id. reason is the end of the line."""
         self.log.info('No command for ability %s on agent %s: %s', ability_id, agent.paw, reason)
 
     async def _get_no_command_reason(self, agent, ability_id, step_facts, facts):
@@ -329,6 +391,16 @@ class ResponseService(BaseService):
         return set(variable.split('[')[0] for variable in re.findall(BasePlanningService.re_variable, command))
 
     async def find_child_processes(self, blue_agent, step, original_pid, relationships, op_type, depth=5):
+        """Search for the children of a process, then for their children, and so on. Each process that is found goes into the process tree.
+
+        :param blue_agent: Agent that runs the search
+        :param step: ability ID or step object of the search for child processes
+        :param original_pid: process ID to start from, as text
+        :param relationships: relationships found so far; one of them has the GUID of the first process
+        :param op_type: `visible` or `hidden`, the operation that gets the commands
+        :param depth: number of generations to search
+        :return: lists of the facts, the links and the relationships of the search
+        """
         process_tree_links = []
         ability_facts = []
         ability_relationships = []
@@ -370,6 +442,14 @@ class ResponseService(BaseService):
         return child_guids
 
     async def add_link_to_process_tree(self, link, pid, guid, parent_guid):
+        """Put a process in the process tree of the computer that the link ran on. The tree is created if there is none.
+
+        :param link: Link whose command has found the process
+        :param pid: process ID, or None if it is not known
+        :param guid: GUID of the process, under which the tree keeps it
+        :param parent_guid: GUID of the parent, or None for a process at the top
+        :raises KeyError: the parent is not in the tree
+        """
         processtree = await self.data_svc.locate('processtrees', match=dict(host=link.host))
         if not processtree:
             processtree = ProcessTree(link.host)
@@ -405,6 +485,17 @@ class ResponseService(BaseService):
         return [(pid, guid, children[0].source.value) for pid, guid in zip(pids, guids)]
 
     async def run_ability_on_agent(self, blue_agent, red_agent_pid, step, agent_facts, original_pid, relationships, op_type):
+        """Run one step of the response on a blue agent, wait for it, and pick the facts that belong to the process in question.
+
+        :param blue_agent: Agent that runs the step
+        :param red_agent_pid: process ID of the red agent, as text
+        :param step: ability ID or step object
+        :param agent_facts: facts that the command can use
+        :param original_pid: process ID of the command that the red agent has run, as text
+        :param relationships: relationships that earlier steps have found
+        :param op_type: `visible` or `hidden`, the operation that gets the commands
+        :return: lists of the facts, the links and the relationships; the first fact of each link is left out of the facts
+        """
         links = await self.task_agent_with_step(blue_agent, step, agent_facts)
         await self.save_to_operation(links, op_type)
         await self.wait_for_link_completion(links, blue_agent)
@@ -437,6 +528,11 @@ class ResponseService(BaseService):
         await self.get_service('data_svc').store(self.ops[op_type])
 
     async def create_operation(self, source, op_type):
+        """Create the running operation that the commands of the response go into, and keep it in ops under op_type.
+
+        :param source: Source of the operation; it is stored too
+        :param op_type: `visible` for an operation that the blue team sees, `hidden` for one with hidden access
+        """
         planner = (await self.get_service('data_svc').locate('planners', match=dict(name='batch')))[0]
         await self.get_service('data_svc').store(source)
         blue_op_name = self.get_config(prop='op_name', name='response')
@@ -509,6 +605,12 @@ class ResponseService(BaseService):
 
     @staticmethod
     def _is_red_agent_guid(relationships, red_pid, fact):
+        """True if a GUID is the last one that was found for the process of the red agent.
+
+        :param relationships: relationships that the commands have found so far
+        :param red_pid: process ID of the red agent, as text
+        :param fact: Fact with the GUID to compare
+        """
         # Empty when another process is the parent: then no command has reported a GUID for the PID of the red agent
         red_guids = [r.target.value for r in relationships if r.source.value.strip() == red_pid]
         return bool(red_guids) and fact.value == red_guids[-1]

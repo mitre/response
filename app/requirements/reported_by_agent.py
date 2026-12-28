@@ -2,6 +2,7 @@ from plugins.response.app.requirements.base_requirement import BaseRequirement
 
 
 class Requirement(BaseRequirement):
+    """Lets an ability use a value only on the agent that has reported it. The abilities that put a backup back need this."""
 
     async def enforce(self, link, operation):
         """

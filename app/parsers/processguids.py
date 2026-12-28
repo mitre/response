@@ -7,9 +7,16 @@ from plugins.response.app.agent_values import only_with_form
 
 
 class Parser(BaseParser):
+    """Finds the IDs and GUIDs of a process and its parent, in the events of Sysmon as text. The last part of a target trait says which of them."""
 
     @only_with_form
     def parse(self, blob):
+        """Return a relationship from the value that the command was given to each value in the output. The values found are added to used_facts too.
+
+        :param blob: events of Sysmon, with lines such as ProcessGuid: {...}
+        :return: list of relationships; one with a value that does not have the form of its trait is left out
+        :raises KeyError: if a target trait ends in anything but id, guid, parentid or parentguid
+        """
         relationships = []
         all_facts = self.used_facts
         for mp in self.mappers:

@@ -93,9 +93,14 @@ def only_with_form(parse):
     """For parse() of a parser: leave out what does not have the form of its trait. The values that the command was given stay."""
     @wraps(parse)
     def parse_with_form(self, blob):
+        """Return what parse finds in the output, without relationships that have a value of a wrong form. The log says which traits. Such values leave used_facts too.
+
+        :param blob: output of the command
+        """
         given = [(fact.trait, fact.value) for fact in self.used_facts]
 
         def is_taken(fact):
+            """Tell if a fact is kept: there is none, the command was given it, or its value has the form of its trait."""
             return not fact or (fact.trait, fact.value) in given or has_form(fact.trait, fact.value)
 
         found = parse(self, blob)

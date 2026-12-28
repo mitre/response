@@ -19,6 +19,12 @@ class Parser(BaseParser):
 
     @only_with_form
     def parse(self, blob):
+        """Return a relationship from the text before the first > of each line to the text behind it, for each mapper.
+
+        :param blob: lines of the form source>target
+        :return: list of relationships; one with a value that does not have the form of its trait is left out
+        :raises ValueError: if a line has no >
+        """
         relationships = []
         for match in filter(str.strip, self.line(blob)):
             source, target = match.split('>', 1)

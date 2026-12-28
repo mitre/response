@@ -13,6 +13,11 @@ ELASTICAT_ABILITY = '1837b43e-4fff-46b2-a604-a602f7540469'
 
 
 async def enable(services):
+    """Start the service of the plugin: settings, routes, the commands of saved operations, and Elasticat as an agent to deploy.
+    With auto_operation_enable it also responds to the steps of red operations.
+
+    :param services: services of Caldera by name
+    """
     BaseWorld.apply_config('response', BaseWorld.strip_yml('plugins/response/conf/response.yml')[0])
     response_svc = ResponseService(services)
     await services.get('data_svc').apply('processtrees')
@@ -30,12 +35,20 @@ async def enable(services):
 
 
 async def expansion(services):
+    """Finish what needs the loaded abilities: set the adversary of the automatic response, and give the abilities their present requirements.
+
+    :param services: services of Caldera by name; response_svc is used
+    """
     response_svc = services.get('response_svc')
     await response_svc.apply_adversary_config()
     await response_svc.renew_requirements()
 
 
 async def destroy(services):
+    """Take Elasticat out of the agents that the page offers to deploy. Called when the plugin is turned off.
+
+    :param services: services of Caldera by name, not used here
+    """
     _unregister_agent(ELASTICAT_ABILITY)
 
 
