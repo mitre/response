@@ -33,7 +33,9 @@ from app.objects.c_objective import Objective
 from app.objects.c_operation import Operation
 from app.objects.c_planner import Planner
 from app.objects.secondclass.c_executor import Executor
+from app.objects.secondclass.c_fact import Fact
 from app.objects.secondclass.c_link import Link
+from app.objects.secondclass.c_parserconfig import ParserConfig
 from app.service.app_svc import AppService
 from app.service.contact_svc import ContactService
 from app.service.data_svc import DataService
@@ -45,6 +47,8 @@ from app.utility.base_planning_svc import BasePlanningService
 from app.utility.base_service import BaseService
 from app.utility.base_world import BaseWorld
 from plugins.response.app.agent_values import FORMS
+from plugins.response.app.c_processtree import ProcessTree
+from plugins.response.app.parsers.processguids import Parser
 from plugins.response.app.response_svc import ResponseService, handle_link_completed
 
 PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -655,7 +659,6 @@ async def test_the_search_asks_once_for_each_process(services, no_waits, caplog)
     assert {guid: parent for guid, (_, parent, _) in _nodes(services).items()} == {STARTED: None, **dict.fromkeys(FAMILY, STARTED)}
 
 
-@pytest.mark.xfail(strict=True, reason='The parser takes the process it found last for the parent of the next one')
 async def test_a_child_process_is_linked_to_its_own_parent(services, no_waits):
     await _prepare_shipped_adversary(services)
     links = await _respond_with_shipped_adversary(services, _process(STARTED, RED_AGENT))
@@ -764,3 +767,34 @@ def test_every_wait_of_the_plugin_is_known():
                 waits += [function.name for loop in loops if any(isinstance(node, ast.Attribute) and node.attr == 'sleep' or
                                                                  isinstance(node, ast.Name) and node.id == 'sleep' for node in ast.walk(loop))]
     assert set(waits) == {'wait_for_link_completion'}
+
+
+SYSMON_CHILDREN = '''
+Message : Process Create:
+          ProcessGuid: {child-1}
+          ProcessId: 101
+          ParentProcessGuid: {parent}
+          ParentProcessId: 100
+
+Message : Process Create:
+          ProcessGuid: {child-2}
+          ProcessId: 102
+          ParentProcessGuid: {parent}
+          ParentProcessId: 100
+'''
+
+
+async def test_every_child_process_is_added_to_the_process_tree(services):
+    mappers = [ParserConfig(source='host.process.guid', edge='has_childprocess_id', target='host.process.id'),
+               ParserConfig(source='host.process.guid', edge='has_childprocess_guid', target='host.process.guid')]
+    parser = Parser(dict(mappers=mappers, used_facts=[Fact('host.process.guid', 'parent')], source_facts=[]))
+    link = SimpleNamespace(host='host-1', relationships=parser.parse(SYSMON_CHILDREN))
+    tree = ProcessTree('host-1')
+    await tree.add_processnode('parent', 100, link)
+    await services['data_svc'].apply('processtrees')
+    await services['data_svc'].store(tree)
+
+    assert await ResponseService(services).process_child_process_links([link], {'parent'}) == ['child-1', 'child-2']
+    assert tree.guid_to_processnode_map['parent'].child_guids == ['child-1', 'child-2']
+    assert await tree.find_original_processes_by_pid(101) == [100]
+    assert await tree.find_original_processes_by_pid(102) == [100]
