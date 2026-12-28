@@ -13,10 +13,12 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from app.objects.c_ability import Ability
 from app.objects.c_adversary import Adversary
+from app.objects.c_agent import Agent
 from app.objects.secondclass.c_executor import Executor
 from app.objects.secondclass.c_link import Link
 from app.utility.base_service import BaseService
 from app.utility.base_world import BaseWorld
+from plugins.response import hook
 from plugins.response.app.c_processtree import ProcessTree
 from plugins.response.app.response_svc import ResponseService
 from plugins.response.tests.core import build_core
@@ -111,6 +113,33 @@ async def test_only_the_blue_team_changes_something(responder_client):
     resp = await responder_client.post(UPDATE, json=dict(adversary_id='for both'), headers=dict(KEY=API_KEYS['blue']))
     assert resp.status == 200
     assert BaseWorld.get_config(prop='adversary', name='response') == 'for both'
+
+
+async def test_all_routes_answer_when_the_chosen_adversary_was_deleted(responder_client):
+    """There is no automatic response then, the plugin starts, and the blue team can choose another adversary."""
+    async def ask(method, path, **kwargs):
+        resp = await responder_client.request(method, path, headers=dict(KEY=API_KEYS['blue']), **kwargs)
+        assert resp.status in (200, 204), (method, path)
+        return await resp.json() if resp.status == 200 else None
+    services = BaseService.get_services()
+    other = BaseWorld.get_config(prop='adversary', name='response')
+    before = [await ask('GET', path) for path in (ADVERSARIES, ABILITIES)]
+    await _store(Adversary, 'adversary_id', 'own', BaseWorld.Access.BLUE)
+    await ask('POST', UPDATE, json=dict(adversary_id='own'))
+    await ask('DELETE', '/api/v2/adversaries/own')
+
+    await hook.expansion(services)
+    for method, path in _find_routes():
+        if method == 'GET':
+            await ask(method, path)
+    assert [await ask('GET', path) for path in (ADVERSARIES, ABILITIES)] == [dict(before[0], auto_response=None), before[1]]
+    red, _ = [await services['data_svc'].store(Agent(paw=group, group=group, host='host-1', platform='windows', executors=['psh'],
+                                                     sleep_min=5, sleep_max=5, watchdog=0)) for group in ('red', 'blue')]
+    await services['response_svc'].respond_to_pid('42', red, 'visible')
+    assert not await services['data_svc'].locate('operations')
+
+    await ask('POST', UPDATE, json=dict(adversary_id=other))
+    assert await ask('GET', ADVERSARIES) == before[0]
 
 
 async def test_an_adversary_of_the_other_team_cannot_be_chosen(responder_client):

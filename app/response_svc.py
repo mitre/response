@@ -222,6 +222,8 @@ class ResponseService(BaseService):
 
     async def get_available_agents(self, agent_to_match):
         await self.refresh_blue_agents_abilities()
+        if not self.adversary:
+            return []
         available_agents = [a for a in self.agents if a.host == agent_to_match.host]
 
         if not available_agents:
@@ -234,6 +236,8 @@ class ResponseService(BaseService):
         self.agents = await self.data_svc.locate('agents', match=dict(access=self.Access.BLUE))
         await self.apply_adversary_config()
         self.abilities = []
+        if not self.adversary:
+            return
         if any(isinstance(step, dict) for step in self.adversary.atomic_ordering):
             self.abilities = self.adversary.steps
             return
@@ -454,11 +458,13 @@ class ResponseService(BaseService):
             self.ops[op_type].add_link(link)
 
     async def apply_adversary_config(self):
+        """Take over the settings of this plugin. `adversary` is None if the one that is set does not exist, for example because
+        a user has deleted it: then there is no automatic response until the blue team chooses another one."""
         blue_adversary = self.get_config(prop='adversary', name='response')
         adversaries = await self.data_svc.locate('adversaries', match=dict(adversary_id=blue_adversary))
         if not adversaries:
             self.log.warning('No automatic response: the adversary %s that is set for it does not exist', blue_adversary)
-        self.adversary = adversaries[0]
+        self.adversary = adversaries[0] if adversaries else None
         self.search_time_range = self._get_search_time_range(self.get_config(prop='search_time_range_msecs', name='response'))
         self.child_process_ability_id = self.get_config(prop='child_process_ability', name='response')
         self.collect_guid_ability_id = self.get_config(prop='collect_guid_ability', name='response')
